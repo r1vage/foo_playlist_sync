@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 **Safety**
 - The check that refuses a destination containing source files now also recognizes the folder through another path, such as a junction or a mapped drive. Before, *Remove files that are no longer in the playlists* could delete the originals.
 - Nothing is removed when all source files are missing. Before, changing the file name pattern while the source drive was unplugged removed every copy.
