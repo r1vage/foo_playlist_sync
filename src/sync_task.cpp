@@ -111,6 +111,7 @@ namespace psync {
 			std::vector<std::wstring> names; // file names to look for, in priority order
 			std::wstring destName;           // without extension
 			bool embedded = true;
+			bool compareContent = false;     // "tags only" mode: covers are compared by a hash of the image
 		};
 
 		struct ArtJob {
@@ -131,20 +132,6 @@ namespace psync {
 			return L"jpg";
 		}
 
-		bool readBytes(const std::wstring& path, std::string& out) {
-			HANDLE h = CreateFileW(longPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-			if (h == INVALID_HANDLE_VALUE) return false;
-			LARGE_INTEGER sz;
-			bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart < (100ll << 20);
-			if (ok) {
-				out.resize((size_t)sz.QuadPart);
-				DWORD got = 0;
-				ok = out.empty() || (ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
-			}
-			CloseHandle(h);
-			return ok;
-		}
-
 		// Finds the cover image for an album folder: an image file next to the tracks, else the embedded
 		// front cover (written to a temp file so it can be copied like any other file).
 		class ArtResolver {
@@ -160,7 +147,7 @@ namespace psync {
 				std::wstring src = findInFolder(dir);
 				std::string bytes;
 				std::wstring ext;
-				if (!src.empty() && readBytes(src, bytes)) {
+				if (!src.empty() && (!m_s.compareContent || readSmallFile(src, bytes))) {
 					ext = lower(src.substr(src.find_last_of(L'.') + 1));
 					if (ext == L"jpeg") ext = L"jpg";
 				} else if (m_s.embedded) {
@@ -183,7 +170,7 @@ namespace psync {
 				}
 				out.sourcePath = src;
 				out.destRel = job.destDir + L"\\" + m_s.destName + L"." + ext;
-				out.tagHash = out.techHash = fnv1a(bytes.data(), bytes.size()); // "tags only" mode compares image content
+				out.tagHash = out.techHash = bytes.empty() ? 0 : fnv1a(bytes.data(), bytes.size()); // 0: unknown
 				return true;
 			}
 
@@ -261,6 +248,11 @@ namespace psync {
 
 			void run_(threaded_process_status& status, abort_callback& abort) {
 				StatusProgress progress(status, abort, m_opt.dryRun);
+				// For runs that end before the engine makes its own report.
+				m_report.dryRun = m_opt.dryRun;
+				m_report.destRoot = m_opt.destRoot;
+				FILETIME now; GetSystemTimeAsFileTime(&now);
+				m_report.startedAt = toInt64(now);
 				auto reader = [this, &abort](const std::wstring& nativePath, uint64_t& tag, uint64_t& tech) -> bool {
 					try {
 						pfc::string8 path = "file://";
@@ -405,8 +397,13 @@ namespace psync {
 		art.enabled = cfg::copyArt;
 		art.names = parseIgnoreList(cfg::artNames.get()); // same "a; b; c" list syntax
 		art.destName = wide(cfg::artDestName.get());
+		for (const wchar_t* e : { L".jpg", L".jpeg", L".png" }) { // typed by habit; the image's own type is added later
+			const size_t n = wcslen(e);
+			if (art.destName.size() >= n && lower(art.destName.substr(art.destName.size() - n)) == e) { art.destName.resize(art.destName.size() - n); break; }
+		}
 		if (art.destName.empty()) art.destName = wide(cfg::defaultArtDestName);
 		art.embedded = cfg::artEmbedded;
+		art.compareContent = opt.policy == ExistingPolicy::TagsOnly;
 		std::vector<ArtJob> artJobs;
 		std::unordered_set<std::wstring> artDirs;
 		std::vector<PlaylistOut> playlists;
@@ -421,7 +418,10 @@ namespace psync {
 			size_t idx = pm->find_playlist_by_guid(sp.guid);
 			if (idx == SIZE_MAX) idx = pm->find_playlist(sp.name);
 			if (idx == SIZE_MAX) {
-				warnings.push_back(L"Playlist not found: " + wide(sp.name));
+				// Its files would all count as "no longer in the playlists".
+				opt.removeOrphans = false;
+				warnings.push_back(L"Playlist not found: " + wide(sp.name) +
+					(cfg::removeOrphans ? L". Nothing was removed from the destination; untick the missing playlist in the preferences to allow it." : L""));
 				continue;
 			}
 			pfc::string8 name;

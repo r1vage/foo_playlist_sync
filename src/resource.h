@@ -32,7 +32,6 @@
 #define IDC_ART_DEST_LABEL          1027
 #define IDC_ART_DEST                1028
 #define IDC_ART_EMBEDDED            1029
-#define IDC_ART_HINT                1030
 #define IDC_SAVE_LOGS               1031
 #define ID_BROWSE_FOLDER            40001
 #define ID_BROWSE_MTP_FIRST         40100

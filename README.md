@@ -27,7 +27,7 @@ Download `foo_playlist_sync-<version>.fb2k-component` and double-click it, or us
 | Never replace | A file at the same path and name always counts as identical. |
 | Keep original created and modified dates | Copied files get the source file's timestamps. When off, they get the time of the copy. |
 | Remove files that are no longer in the playlists | Deletes destination files that the selected playlists no longer contain. Empty folders are removed too. |
-| ↳ Only files copied by Playlist Sync | (Default, safer.) Only removes files that an earlier sync copied. When off, **every** other file in the destination folder is removed. |
+| ↳ Only files copied by Playlist Sync | (Default, safer.) Only removes files that an earlier sync copied. When off, **every** other file in the destination folder is removed. If the file name pattern starts with a fixed folder (`Music\%artist%\...`), files that Playlist Sync did not copy are only removed inside that folder. |
 | Album art: Copy cover to each album folder | Puts one cover image into every album folder on the destination. **Find** lists image names to look for next to the album's tracks, in priority order (default `folder; front; cover`, as .jpg/.jpeg/.png). **Else use embedded cover** falls back to the front cover embedded in the first track. **Save as** is the name on the destination (default `folder`); the image type is kept. Covers are compared, replaced and removed like tracks. |
 | Create .nomedia file in the destination folder | Puts an empty `.nomedia` file in the destination folder. Android media scanners then skip the folder and everything below it. Note that apps relying on Android's media library won't see the music either; folder-based players still do. Playlist Sync never removes this file. |
 | Write .m3u8 playlist files | Writes one UTF-8 playlist per synced playlist, with paths relative to the playlist file. *Linux-style* uses `/` and LF line endings for players that need them. |
@@ -41,8 +41,8 @@ Download `foo_playlist_sync-<version>.fb2k-component` and double-click it, or us
   - Copies go to a temporary `*.psync-tmp` file first and replace the old file only when complete. Pulling the cable mid-copy never leaves a half-written file under the real name.
   - Free space is checked before anything is changed.
   - A source file that is temporarily missing (for example, an unplugged library drive) never causes its copy to be deleted. The same goes for album covers.
-  - With *Remove files* on, a destination folder that contains the source files is refused.
-  - If none of the playlists' files could be synced, nothing is deleted.
+  - With *Remove files* on, a destination folder that contains the source files is refused, also when it is reached through another path (mapped drive, junction).
+  - If none of the playlists' files could be synced, or a selected playlist no longer exists, nothing is deleted.
 - Files are removed first, to make room, and copied afterwards. Cancelling keeps everything consistent: the report lists what was done before you cancelled.
 
 ## Report

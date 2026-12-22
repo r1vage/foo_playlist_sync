@@ -11,8 +11,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <memory>
+#include <stdexcept>
 #include <unordered_map>
 
 #pragma comment(lib, "PortableDeviceGuids.lib")
@@ -24,17 +24,6 @@ using Microsoft::WRL::ComPtr;
 namespace psync {
 
 	namespace {
-
-		// Set PSYNC_MTP_TRACE=1 to print the duration of each device operation to stderr (diagnostics only).
-		struct OpTimer {
-			const wchar_t* what;
-			ULONGLONG t0 = GetTickCount64();
-			explicit OpTimer(const wchar_t* w) : what(w) {}
-			~OpTimer() {
-				static const bool on = GetEnvironmentVariableW(L"PSYNC_MTP_TRACE", nullptr, 0) > 0;
-				if (on) fwprintf(stderr, L"[mtp] %-12s %5llu ms\n", what, GetTickCount64() - t0);
-			}
-		};
 
 		std::wstring hrText(HRESULT hr) { return sysErrorText((unsigned long)hr); }
 
@@ -111,18 +100,17 @@ namespace psync {
 			return dev->Open(id.c_str(), client.Get());
 		}
 
-		std::vector<std::wstring> childIds(IPortableDeviceContent* content, const std::wstring& parent) {
-			std::vector<std::wstring> ids;
+		HRESULT childIds(IPortableDeviceContent* content, const std::wstring& parent, std::vector<std::wstring>& ids) {
 			ComPtr<IEnumPortableDeviceObjectIDs> e;
-			if (FAILED(content->EnumObjects(0, parent.c_str(), nullptr, &e))) return ids;
+			HRESULT hr = content->EnumObjects(0, parent.c_str(), nullptr, &e);
+			if (FAILED(hr)) return hr;
 			for (;;) {
 				PWSTR batch[64] = {};
 				DWORD got = 0;
-				HRESULT hr = e->Next(64, batch, &got);
+				hr = e->Next(64, batch, &got);
 				for (DWORD i = 0; i < got; ++i) ids.push_back(takeString(batch[i]));
-				if (hr != S_OK || got == 0) break;
+				if (hr != S_OK || got == 0) return hr;
 			}
-			return ids;
 		}
 
 		struct StorageRef { std::wstring id, name; };
@@ -133,7 +121,9 @@ namespace psync {
 			if (!keys) return out;
 			keys->Add(WPD_OBJECT_NAME);
 			keys->Add(WPD_FUNCTIONAL_OBJECT_CATEGORY);
-			for (auto& id : childIds(content, WPD_DEVICE_OBJECT_ID)) {
+			std::vector<std::wstring> ids;
+			childIds(content, WPD_DEVICE_OBJECT_ID, ids);
+			for (auto& id : ids) {
 				ComPtr<IPortableDeviceValues> v;
 				if (FAILED(props->GetValues(id.c_str(), keys.Get(), &v))) continue;
 				GUID cat{};
@@ -302,7 +292,6 @@ namespace psync {
 				if (FAILED(m_content->Transfer(&res))) return false;
 				DWORD optimal = 0;
 				ComPtr<IStream> stream;
-				OpTimer timer(L"read");
 				if (FAILED(res->GetStream(c->id.c_str(), WPD_RESOURCE_DEFAULT, STGM_READ, &optimal, &stream))) return false;
 				out.clear();
 				std::vector<char> buf(std::clamp<DWORD>(optimal, 64 * 1024, 1024 * 1024));
@@ -364,10 +353,15 @@ namespace psync {
 				return pos == std::wstring::npos ? rel : rel.substr(pos + 1);
 			}
 
+			// Throws when the device doesn't answer: an incomplete listing would make files (even the sync state file)
+			// look as if they didn't exist.
 			std::unordered_map<std::wstring, Child> loadChildrenOf(const std::wstring& parentId) {
+				const auto check = [](HRESULT hr) {
+					if (FAILED(hr)) throw std::runtime_error("The device stopped answering while a folder was being read. Reconnect it and sync again.");
+				};
 				std::unordered_map<std::wstring, Child> out;
 				auto keys = create<IPortableDeviceKeyCollection>(CLSID_PortableDeviceKeyCollection);
-				if (!keys) return out;
+				if (!keys) check(E_FAIL);
 				keys->Add(WPD_OBJECT_ORIGINAL_FILE_NAME);
 				keys->Add(WPD_OBJECT_NAME);
 				keys->Add(WPD_OBJECT_CONTENT_TYPE);
@@ -375,10 +369,13 @@ namespace psync {
 				keys->Add(WPD_OBJECT_DATE_MODIFIED);
 				// One request per file. Measured on a phone (3,800 files in 1,500 folders): about 1 s in total, and the
 				// bulk properties interface was no faster. A phone's very first listing of a folder is slow either way.
-				OpTimer timer(L"list");
-				for (auto& id : childIds(m_content.Get(), parentId)) {
+				std::vector<std::wstring> ids;
+				check(childIds(m_content.Get(), parentId, ids));
+				for (auto& id : ids) {
 					ComPtr<IPortableDeviceValues> v;
-					if (FAILED(m_props->GetValues(id.c_str(), keys.Get(), &v))) continue;
+					const HRESULT hr = m_props->GetValues(id.c_str(), keys.Get(), &v);
+					if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) continue; // deleted meanwhile
+					check(hr);
 					Child c;
 					c.id = id;
 					if (childFromValues(v.Get(), c)) out[pathKey(c.name)] = std::move(c);
@@ -452,7 +449,6 @@ namespace psync {
 				v->SetGuidValue(WPD_OBJECT_CONTENT_TYPE, WPD_CONTENT_TYPE_FOLDER);
 				v->SetGuidValue(WPD_OBJECT_FORMAT, WPD_OBJECT_FORMAT_PROPERTIES_ONLY);
 				LPWSTR id = nullptr;
-				OpTimer timer(L"mkdir");
 				HRESULT hr = m_content->CreateObjectWithPropertiesOnly(v.Get(), &id);
 				if (FAILED(hr)) { err = L"Couldn't create folder \"" + name + L"\": " + hrText(hr); return false; }
 				newId = takeString(id);
@@ -472,8 +468,8 @@ namespace psync {
 				HRESULT hr = coll->Add(&pv);
 				PropVariantClear(&pv);
 				if (FAILED(hr)) return hr;
-				OpTimer timer(L"delete");
-				return m_content->Delete(PORTABLE_DEVICE_DELETE_NO_RECURSION, coll.Get(), nullptr);
+				hr = m_content->Delete(PORTABLE_DEVICE_DELETE_NO_RECURSION, coll.Get(), nullptr);
+				return hr == S_FALSE ? E_FAIL : hr; // S_FALSE: the object could not be deleted
 			}
 
 			bool renameObject(const std::wstring& id, const std::wstring& name) {
@@ -481,7 +477,6 @@ namespace psync {
 				if (!v) return false;
 				v->SetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, name.c_str());
 				ComPtr<IPortableDeviceValues> results;
-				OpTimer timer(L"rename");
 				HRESULT hr = m_props->SetValues(id.c_str(), v.Get(), &results);
 				if (hr != S_OK) return false;
 				// Keep the display name in step; some devices don't allow it, which is harmless.
@@ -514,7 +509,6 @@ namespace psync {
 
 				ComPtr<IStream> stream;
 				DWORD optimal = 0;
-				OpTimer timer(L"upload");
 				HRESULT hr = m_content->CreateObjectWithPropertiesAndData(v.Get(), &stream, &optimal, nullptr);
 				if (FAILED(hr)) { err = L"Couldn't start upload: " + hrText(hr); return false; }
 

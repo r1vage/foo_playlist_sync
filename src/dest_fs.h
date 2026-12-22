@@ -44,6 +44,8 @@ namespace psync {
 		// is not an error: rootMissing is set and the destination behaves as empty.
 		virtual bool openRoot(bool create, bool& rootMissing, std::wstring& err) = 0;
 
+		// Throws std::runtime_error when the device doesn't answer (MTP); "doesn't exist" must be certain. The same goes
+		// for every other call that has to look into a folder.
 		virtual DestStat stat(const std::wstring& rel) = 0;
 
 		// Every file below the root (recursively), skipping system folders. Return false from cb to stop.
@@ -95,6 +97,7 @@ namespace psync {
 	std::wstring sysErrorText(unsigned long code);
 	std::wstring parentRel(const std::wstring& rel);
 	std::wstring longPath(const std::wstring& path); // \\?\ form, lifts the 260 character limit
+	bool readSmallFile(const std::wstring& path, std::string& out); // whole file, up to 100 MB
 	int64_t toInt64(const _FILETIME& ft);
 	_FILETIME toFileTime(int64_t v);
 }

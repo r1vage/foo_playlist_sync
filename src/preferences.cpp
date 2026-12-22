@@ -145,9 +145,9 @@ namespace psync {
 				auto selected = cfg::getSelectedPlaylists();
 				auto pm = playlist_manager_v5::get();
 				// Same lookup as startSync: by GUID, else by name when that GUID is gone (playlist deleted and re-created).
-				auto isSelected = [&](const GUID& g, const char* name, bool& matchedByName) {
+				auto isSelected = [&](const GUID& g, const char* name) {
 					for (auto& s : selected) if (s.guid == g) return true;
-					for (auto& s : selected) if (pm->find_playlist_by_guid(s.guid) == SIZE_MAX && s.name == name) { matchedByName = true; return true; }
+					for (auto& s : selected) if (pm->find_playlist_by_guid(s.guid) == SIZE_MAX && s.name == name) return true;
 					return false;
 				};
 				std::vector<bool> used(selected.size(), false);
@@ -156,8 +156,7 @@ namespace psync {
 					pfc::string8 name;
 					pm->playlist_get_name(i, name);
 					cfg::SelectedPlaylist row{ pm->playlist_get_guid(i), name };
-					bool byName = false;
-					bool checked = isSelected(row.guid, name, byName);
+					bool checked = isSelected(row.guid, name);
 					for (size_t s = 0; s < selected.size(); ++s) if (selected[s].guid == row.guid) used[s] = true;
 					int idx = m_playlistList.InsertItem(m_playlistList.GetItemCount(), pfc::stringcvt::string_wide_from_utf8(name));
 					m_playlistList.SetCheckState(idx, checked);

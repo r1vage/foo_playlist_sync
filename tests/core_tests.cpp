@@ -12,6 +12,7 @@
 #include <objbase.h>
 
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -338,6 +339,102 @@ static void testRemoveAllRefusesSourceInsideDest() {
 	CHECK(!exists(fx.src + L"\\.playlist_sync"));
 }
 
+static void testRemovalRefusesSourceBehindJunction() {
+	std::printf("removal: refuses the source folder reached through another path\n");
+	Fixture fx(L"junction");
+	writeFile(fx.src + L"\\lib\\a.mp3", "a");
+	writeFile(fx.src + L"\\lib\\b.mp3", "b");
+	_wsystem((L"mklink /J \"" + fx.dst + L"\" \"" + fx.src + L"\" >nul").c_str());
+	CHECK(exists(fx.dst + L"\\lib\\a.mp3"));
+	Options o = fx.opts();
+	o.removeOrphans = true;
+	for (bool managed : { false, true }) {
+		o.removeOnlyManaged = managed;
+		Report r = run(o, { fx.file(L"lib\\a.mp3", L"Artist\\a.mp3") });
+		CHECK(!r.fatalError.empty());
+	}
+	CHECK(exists(fx.src + L"\\lib\\a.mp3"));
+	CHECK(exists(fx.src + L"\\lib\\b.mp3"));
+	RemoveDirectoryW(fx.dst.c_str()); // the link only
+
+	// The other way round: a link inside the destination that leads to the sources.
+	CreateDirectoryW(fx.dst.c_str(), nullptr);
+	const std::wstring link = fx.dst + L"\\link";
+	_wsystem((L"mklink /J \"" + link + L"\" \"" + fx.src + L"\\lib\" >nul").c_str());
+	SourceFile viaLink = fx.file(L"", L"link\\a.mp3");
+	viaLink.sourcePath = link + L"\\a.mp3";
+	CHECK(exists(viaLink.sourcePath));
+	CHECK(!run(o, { viaLink }).fatalError.empty());
+	RemoveDirectoryW(link.c_str());
+
+	// A sibling whose name merely starts the same is not inside the destination.
+	o.destRoot = fx.src + L"\\li";
+	Report r2 = run(o, { fx.file(L"lib\\a.mp3", L"a.mp3") });
+	CHECK(r2.fatalError.empty());
+}
+
+static void testAllSourcesMissingRemovesNothing() {
+	std::printf("safety: source drive unplugged and pattern changed removes nothing\n");
+	Fixture fx(L"allmissing");
+	writeFile(fx.src + L"\\a.mp3", "a");
+	Options o = fx.opts();
+	o.removeOrphans = true;
+	run(o, { fx.file(L"a.mp3", L"X\\a.mp3") });
+	DeleteFileW((fx.src + L"\\a.mp3").c_str());
+	Report r = run(o, { fx.file(L"a.mp3", L"Y\\a.mp3") });
+	CHECK(!r.fatalError.empty());
+	CHECK(exists(fx.dst + L"\\X\\a.mp3"));
+}
+
+static void testHashNames() {
+	std::printf("names starting with #\n");
+	Fixture fx(L"hash");
+	writeFile(fx.src + L"\\a.mp3", "a");
+	writeFile(fx.src + L"\\b.mp3", "b");
+	setMtime(fx.src + L"\\a.mp3", -86400 * 30);
+	Options o = fx.opts();
+	o.preserveTimestamps = false; // only the sync state knows the source's date
+	o.writePlaylists = true;
+	const std::vector<SourceFile> files{ fx.file(L"a.mp3", L"#1 Dads\\a.mp3"), fx.file(L"b.mp3", L"b.mp3") };
+	const PlaylistOut pl{ L"P", { { L"#1 Dads\\a.mp3", 1, L"A" } } };
+	run(o, files, { pl });
+	CHECK(readFile(fx.dst + L"\\P.m3u8") == "#EXTM3U\r\n#EXTINF:1,A\r\n.\\#1 Dads\\a.mp3\r\n");
+	Report r = run(o, files, { pl });
+	CHECK(r.count(Action::Skipped) == 2);
+	o.playlistUnixStyle = true;
+	run(o, files, { pl });
+	CHECK(readFile(fx.dst + L"\\P.m3u8") == "#EXTM3U\n#EXTINF:1,A\n./#1 Dads/a.mp3\n");
+
+	o.removeOrphans = true;
+	run(o, { files[1] }, { pl });
+	CHECK(!exists(fx.dst + L"\\#1 Dads"));
+	CHECK(exists(fx.dst + L"\\b.mp3"));
+}
+
+static void testRemoveAllAfterScopeChange() {
+	std::printf("remove everything: also our own files outside the scope folder\n");
+	Fixture fx(L"rmprefix");
+	writeFile(fx.src + L"\\a.mp3", "a");
+	Options o = fx.opts();
+	o.removeOrphans = true;
+	o.removeOnlyManaged = false;
+	o.removalScope = L"Music";
+	run(o, { fx.file(L"a.mp3", L"Music\\a.mp3"), });
+	writeFile(fx.dst + L"\\Music\\foreign.mp3", "not ours");
+	writeFile(fx.dst + L"\\Music2\\stale.mp3", "stale");
+	o.removalScope = L"Music2";
+	Report r = run(o, { fx.file(L"a.mp3", L"Music2\\b.mp3") });
+	CHECK(r.count(Action::Removed) == 2);
+	CHECK(!exists(fx.dst + L"\\Music\\a.mp3"));
+	CHECK(!exists(fx.dst + L"\\Music2\\stale.mp3"));
+	CHECK(exists(fx.dst + L"\\Music\\foreign.mp3"));
+
+	// A file that is both recorded and inside the scope is removed once.
+	Report r2 = run(o, { fx.file(L"a.mp3", L"Music2\\c.mp3") });
+	CHECK(r2.count(Action::Removed) == 1);
+	CHECK(r2.count(Action::Error) == 0);
+}
+
 static void testKeepStems() {
 	std::printf("covers of an unreachable source folder are kept\n");
 	Fixture fx(L"keepstems");
@@ -625,6 +722,7 @@ public:
 	bool rootExists = true;
 	uint64_t freeBytes = 1ull << 40;
 	int uploads = 0;
+	std::wstring deadFolder; // the device stops answering when this folder is read
 
 	std::wstring describe() const override { return L"mem://test"; }
 	bool openRoot(bool create, bool& missing, std::wstring&) override {
@@ -633,6 +731,7 @@ public:
 		return true;
 	}
 	DestStat stat(const std::wstring& rel) override {
+		if (!deadFolder.empty() && parentRel(rel) == deadFolder) throw std::runtime_error("no answer");
 		DestStat st;
 		auto f = files.find(pathKey(rel));
 		if (f != files.end()) { st.exists = true; st.size = f->second.data.size(); return st; }
@@ -726,6 +825,41 @@ static void testMtpLikeDestination() {
 	Report r6 = runMem(fs, o, { fx.file(L"a.mp3", L"Art\\a.mp3"), fx.file(L"big.mp3", L"big.mp3") });
 	CHECK(!r6.fatalError.empty());
 	CHECK(fs.uploads == before);
+
+	// A replacement needs room next to the old file, which goes away only afterwards.
+	writeFile(fx.src + L"\\a.mp3", std::string(150, 'y'));
+	fs.files[pathKey(L"Art\\a.mp3")].data = std::string(140, 'x');
+	Report r7 = runMem(fs, o, { fx.file(L"a.mp3", L"Art\\a.mp3", 2) });
+	CHECK(!r7.fatalError.empty());
+	fs.freeBytes = 150;
+	Report r8 = runMem(fs, o, { fx.file(L"a.mp3", L"Art\\a.mp3", 2) });
+	CHECK(r8.fatalError.empty());
+	CHECK(r8.count(Action::Replaced) == 1);
+}
+
+static void testDeviceStopsAnswering() {
+	std::printf("a device that stops answering is an error, not an empty folder\n");
+	Fixture fx(L"deadfolder");
+	writeFile(fx.src + L"\\a.mp3", "a");
+	writeFile(fx.src + L"\\b.mp3", "b");
+	MemFs fs;
+	Options o = fx.opts();
+	const std::vector<SourceFile> files{ fx.file(L"a.mp3", L"A\\a.mp3"), fx.file(L"b.mp3", L"B\\b.mp3") };
+	runMem(fs, o, files);
+	const std::string state = fs.files[pathKey(kManifestName)].data;
+	const int uploads = fs.uploads;
+
+	fs.deadFolder = L"B";
+	Report r = runMem(fs, o, files);
+	CHECK(r.fatalError == L"no answer");
+	CHECK(r.count(Action::Skipped) == 1); // what was done before stays in the report
+	CHECK(fs.uploads == uploads);
+	CHECK(fs.files[pathKey(kManifestName)].data == state);
+
+	// A folder that is only looked at to tidy up the state: its records are kept.
+	Report r2 = runMem(fs, o, { files[0] });
+	CHECK(r2.fatalError.empty());
+	CHECK(fs.files[pathKey(kManifestName)].data == state);
 }
 
 static void testNomedia() {
@@ -854,36 +988,6 @@ static int mtpDiagnostics(int argc, wchar_t** argv) {
 		std::printf("%zu file(s)\n", n);
 	}
 	if (argc >= 3 && wcscmp(argv[1], L"--mtp-selftest") == 0) return mtpSelfTest(argv[2]);
-	if (argc >= 3 && wcscmp(argv[1], L"--mtp-dryrun") == 0) {
-		// Preview (dry run) of every file in the destination's sync record; sources are fake, so this
-		// measures the destination side of a comparison only. Changes nothing.
-		auto fs = createMtpFs(argv[2]);
-		bool missing = false;
-		std::wstring err;
-		std::string manifest;
-		if (!fs->openRoot(false, missing, err) || !fs->readFile(kManifestName, manifest)) { std::printf("no sync record\n"); return 1; }
-		std::vector<SourceFile> files;
-		size_t pos = 0;
-		while ((pos = manifest.find('\n', pos)) != std::string::npos) {
-			size_t tab = manifest.find('\t', ++pos);
-			if (tab == std::string::npos || manifest[pos] == '#') continue;
-			std::string rel = manifest.substr(pos, tab - pos);
-			int n = MultiByteToWideChar(CP_UTF8, 0, rel.data(), (int)rel.size(), nullptr, 0);
-			std::wstring w(n, L'\0');
-			MultiByteToWideChar(CP_UTF8, 0, rel.data(), (int)rel.size(), w.data(), n);
-			SourceFile f;
-			f.sourcePath = L"Z:\\does-not-exist\\" + w;
-			f.destRel = w;
-			files.push_back(f);
-		}
-		Options o;
-		o.destRoot = argv[2];
-		o.dryRun = true;
-		const ULONGLONG t0 = GetTickCount64();
-		NullProgress p;
-		Report r = runSync(o, files, {}, p, nullptr);
-		std::printf("%zu files compared in %llu ms (%zu present on device)\n", files.size(), GetTickCount64() - t0, r.count(Action::Error));
-	}
 	return 0;
 }
 
@@ -910,6 +1014,10 @@ int wmain(int argc, wchar_t** argv) {
 	testRemoveAll();
 	testRemoveAllScopeAndHidden();
 	testRemoveAllRefusesSourceInsideDest();
+	testRemovalRefusesSourceBehindJunction();
+	testAllSourcesMissingRemovesNothing();
+	testHashNames();
+	testRemoveAllAfterScopeChange();
 	testKeepStems();
 	testIgnoreListChange();
 	testUnreadableManifestChangesNothing();
@@ -921,6 +1029,7 @@ int wmain(int argc, wchar_t** argv) {
 	testPlaylistSkipsCollidedTrack();
 	testAbort();
 	testMtpLikeDestination();
+	testDeviceStopsAnswering();
 	testNomedia();
 
 	removeTree(g_base);

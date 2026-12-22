@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <exception>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,6 +20,7 @@ namespace psync {
 		constexpr int64_t kDateTolerance = 2 * kTicksPerSecond; // FAT stores times with 2 s resolution
 		constexpr const wchar_t* kManifestHeader = L"#playlist_sync manifest 1";
 		constexpr const wchar_t* kTagSchemeKey = L"#tagscheme\t"; // a comment line to older versions
+		constexpr const wchar_t* kManifestColumns = L"# destination\tsource size\tsource mtime\ttag hash\ttech hash";
 
 		struct ManifestEntry {
 			std::wstring destRel;
@@ -48,6 +50,21 @@ namespace psync {
 				st.ctime = toInt64(d.ftCreationTime);
 			}
 			return st;
+		}
+
+		// Comparison key of a folder's real location, so that junctions, mapped and subst drives match the folder they
+		// lead to. A folder that can't be opened keeps the path as given.
+		std::wstring realDirKey(const std::wstring& dir) {
+			std::wstring real = longPath(dir);
+			HANDLE h = CreateFileW(real.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+			if (h != INVALID_HANDLE_VALUE) {
+				std::vector<wchar_t> buf(32768);
+				const DWORD n = GetFinalPathNameByHandleW(h, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+				if (n > 0 && n < buf.size()) real.assign(buf.data(), n);
+				CloseHandle(h);
+			}
+			if (real.back() != L'\\') real += L'\\';
+			return pathKey(real);
 		}
 
 		std::string toUtf8(const std::wstring& w) {
@@ -91,7 +108,7 @@ namespace psync {
 					continue;
 				}
 				if (line.rfind(kTagSchemeKey, 0) == 0) { tagScheme = _wcstoui64(line.c_str() + wcslen(kTagSchemeKey), nullptr, 16); continue; }
-				if (line.empty() || line[0] == L'#') continue;
+				if (line == kManifestColumns) continue; // not every '#' line: a path can start with one ("#1 Dads\\...")
 				std::vector<std::wstring> f;
 				size_t s = 0;
 				for (;;) {
@@ -119,7 +136,7 @@ namespace psync {
 			std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) { return a->destRel < b->destRel; });
 			std::wstring text = kManifestHeader;
 			text += L"\n" + (kTagSchemeKey + hex64(tagScheme));
-			text += L"\n# destination\tsource size\tsource mtime\ttag hash\ttech hash\n";
+			text += std::wstring(L"\n") + kManifestColumns + L"\n";
 			for (auto e : sorted) {
 				text += e->destRel + L"\t" + std::to_wstring(e->srcSize) + L"\t" + std::to_wstring(e->srcMtime) + L"\t" +
 					hex64(e->tagHash) + L"\t" + hex64(e->techHash) + L"\n";
@@ -200,6 +217,7 @@ namespace psync {
 				for (size_t i = 0; i < depth; ++i) up += L"..\\";
 			}
 			std::wstring p = up + destRel;
+			if (p[0] == L'#') p = L".\\" + p; // players take a line that starts with '#' for a comment
 			if (unix) std::replace(p.begin(), p.end(), L'\\', L'/');
 			return p;
 		}
@@ -300,17 +318,29 @@ namespace psync {
 		return runSync(opt, *fs, std::move(files), playlists, progress, readDestTags);
 	}
 
+	static void syncInto(Report& rep, const Options& opt, DestFs& fs, std::vector<SourceFile> files,
+		const std::vector<PlaylistOut>& playlists, Progress& progress, const DestTagReader& readDestTags);
+
 	Report runSync(const Options& opt, DestFs& fs, std::vector<SourceFile> files, const std::vector<PlaylistOut>& playlists,
 		Progress& progress, const DestTagReader& readDestTags) {
-
 		Report rep;
 		rep.dryRun = opt.dryRun;
 		const ULONGLONG t0 = GetTickCount64();
-		{
-			FILETIME now; GetSystemTimeAsFileTime(&now);
-			rep.startedAt = toInt64(now);
+		FILETIME now; GetSystemTimeAsFileTime(&now);
+		rep.startedAt = toInt64(now);
+		try {
+			syncInto(rep, opt, fs, std::move(files), playlists, progress, readDestTags);
+		} catch (std::exception const& e) { // the entries so far stay in the report
+			rep.destRoot = fs.describe();
+			rep.fatalError = fromUtf8(e.what());
 		}
-		auto finish = [&]() -> Report& { rep.seconds = (GetTickCount64() - t0) / 1000.0; return rep; };
+		rep.seconds = (GetTickCount64() - t0) / 1000.0;
+		return rep;
+	}
+
+	static void syncInto(Report& rep, const Options& opt, DestFs& fs, std::vector<SourceFile> files,
+		const std::vector<PlaylistOut>& playlists, Progress& progress, const DestTagReader& readDestTags) {
+
 		auto add = [&](Action a, const std::wstring& rel, const std::wstring& src, uint64_t size, const std::wstring& reason) {
 			rep.entries.push_back(ReportEntry{ a, rel, src, size, reason });
 		};
@@ -327,7 +357,7 @@ namespace psync {
 			if (!fs.openRoot(!opt.dryRun, rootMissing, err)) {
 				rep.destRoot = fs.describe();
 				rep.fatalError = err;
-				return finish();
+				return;
 			}
 		}
 		rep.destRoot = fs.describe();
@@ -339,7 +369,7 @@ namespace psync {
 		if (!rootMissing && !loadManifest(fs, oldManifest, oldTagScheme)) {
 			rep.fatalError = std::wstring(L"Couldn't read the sync state file (") + kManifestName + L") on the destination, so nothing "
 				L"was changed. If the file is damaged or from a newer version, delete it and sync again.";
-			return finish();
+			return;
 		}
 		// Tag hashes made with another ignore list can't be compared with today's; 0 means unknown.
 		if (oldTagScheme != opt.tagScheme) for (auto& kv : oldManifest) kv.second.tagHash = 0;
@@ -381,7 +411,6 @@ namespace psync {
 			}
 			destOwner[destKey] = i;
 			desired.insert(destKey);
-			++validTracks;
 
 			const auto oldIt = oldManifest.find(destKey);
 			const ManifestEntry* old = oldIt != oldManifest.end() ? &oldIt->second : nullptr;
@@ -400,6 +429,7 @@ namespace psync {
 				continue;
 			}
 
+			++validTracks;
 			ManifestEntry fresh{ f.destRel, src.size, src.mtime, f.tagHash, f.techHash };
 
 			if (!dst.exists) {
@@ -495,37 +525,42 @@ namespace psync {
 		if (!rep.aborted && opt.removeOrphans && !rootMissing) {
 			if (validTracks == 0) {
 				rep.fatalError = L"None of the selected playlists' files could be synced, so nothing was removed (safety check).";
-				return finish();
+				return;
 			}
 			// A destination that contains the sources (e.g. the library's own folder) would delete the library. Files
 			// found in place are adopted into the sync state, so this applies to both removal modes.
 			std::wstring rootPath;
 			if (fs.localPath(L"", rootPath)) {
-				const std::wstring rootKey = pathKey(rootPath) + L"\\";
+				// Both as written and by real location: a link inside the destination may lead out to the sources.
+				const std::wstring rootKey = pathKey(rootPath) + L"\\", realRootKey = realDirKey(rootPath + L"\\");
+				std::unordered_map<std::wstring, bool> insideRoot; // by source folder
 				for (auto& f : files) {
-					if (f.sourcePath.empty() || pathKey(f.sourcePath).rfind(rootKey, 0) != 0) continue;
+					if (f.sourcePath.empty()) continue;
+					const std::wstring dir = f.sourcePath.substr(0, f.sourcePath.find_last_of(L'\\') + 1);
+					auto known = insideRoot.find(dir);
+					if (known == insideRoot.end()) known = insideRoot.emplace(dir, pathKey(dir).rfind(rootKey, 0) == 0 || realDirKey(dir).rfind(realRootKey, 0) == 0).first;
+					if (!known->second) continue;
 					rep.fatalError = L"The destination folder contains source files (" + f.sourcePath + L"). \"Remove files that are "
 						L"no longer in the playlists\" could delete them, so nothing was changed.";
-					return finish();
+					return;
 				}
 			}
 			progress.setPhase(L"Looking for files to remove");
-			if (opt.removeOnlyManaged) {
-				for (auto& kv : oldManifest) {
-					if (kept(kv.first)) continue;
-					DestStat st = fs.stat(kv.second.destRel);
-					if (st.exists && !st.isDir) removals.push_back(Removal{ kv.second.destRel, st.size });
-				}
-			} else {
-				// Only inside the scope folder, and never hidden (dot) files or folders: on phones those belong
-				// to the system or other apps (.thumbnails, .nomedia, ...).
+			for (auto& kv : oldManifest) {
+				if (kept(kv.first)) continue;
+				DestStat st = fs.stat(kv.second.destRel);
+				if (st.exists && !st.isDir) removals.push_back(Removal{ kv.second.destRel, st.size });
+			}
+			if (!opt.removeOnlyManaged) {
+				// Files we didn't copy: only inside the scope folder, and never hidden (dot) files or folders: on phones
+				// those belong to the system or other apps (.thumbnails, .nomedia, ...).
 				const std::wstring scope = sanitizeRel(opt.removalScope);
 				const std::wstring scopeKey = scope.empty() ? std::wstring() : pathKey(scope) + L"\\";
 				fs.listFiles([&](const std::wstring& rel, uint64_t size) {
 					const std::wstring key = pathKey(rel);
 					if (!scopeKey.empty() && key.rfind(scopeKey, 0) != 0) return !checkAbort();
 					const bool hidden = rel[0] == L'.' || rel.find(L"\\.") != std::wstring::npos;
-					if (!hidden && !kept(key)) removals.push_back(Removal{ rel, size });
+					if (!hidden && !oldManifest.count(key) && !kept(key)) removals.push_back(Removal{ rel, size });
 					return !checkAbort();
 				});
 			}
@@ -534,14 +569,19 @@ namespace psync {
 
 		// ---- Free space check ----
 		if (!rep.aborted && !rootMissing) {
-			int64_t needed = 0;
-			for (auto& c : copies) needed += (int64_t)c.src.size - (c.replace ? (int64_t)c.dst.size : 0);
-			for (auto& r : removals) needed -= (int64_t)r.size;
+			// Peak use, in the order things happen: an old file is only deleted once its replacement is complete.
+			int64_t used = 0, needed = 0;
+			for (auto& r : removals) used -= (int64_t)r.size;
+			for (auto& c : copies) {
+				used += (int64_t)c.src.size;
+				needed = std::max(needed, used);
+				if (c.replace) used -= (int64_t)c.dst.size;
+			}
 			uint64_t freeBytes = 0;
 			if (needed > 0 && fs.freeSpace(freeBytes) && (uint64_t)needed > freeBytes) {
 				std::wstring msg = L"Not enough free space on the destination: " + formatBytesShort((uint64_t)needed) +
 					L" needed, " + formatBytesShort(freeBytes) + L" available.";
-				if (!opt.dryRun) { rep.fatalError = msg + L" Nothing was changed."; return finish(); }
+				if (!opt.dryRun) { rep.fatalError = msg + L" Nothing was changed."; return; }
 				add(Action::Error, L"", L"", 0, msg);
 			}
 		}
@@ -686,7 +726,9 @@ namespace psync {
 			for (auto& e : rep.entries) if (e.action == Action::Removed) removedKeys.insert(pathKey(e.destRel));
 			for (auto& kv : oldManifest) {
 				if (newManifest.count(kv.first) || removedKeys.count(kv.first) || desired.count(kv.first)) continue;
-				if (fs.stat(kv.second.destRel).exists) newManifest[kv.first] = kv.second;
+				bool exists = true; // also when the device doesn't answer: a stale record is harmless, a lost one isn't
+				try { exists = fs.stat(kv.second.destRel).exists; } catch (std::exception const&) {}
+				if (exists) newManifest[kv.first] = kv.second;
 			}
 			std::wstring err;
 			if (!saveManifest(fs, newManifest, opt.tagScheme, err)) {
@@ -695,6 +737,5 @@ namespace psync {
 		}
 
 		progress.setProgress(1.0);
-		return finish();
 	}
 }

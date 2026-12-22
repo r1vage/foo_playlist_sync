@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+**Safety**
+- The check that refuses a destination containing source files now also recognizes the folder through another path, such as a junction or a mapped drive. Before, *Remove files that are no longer in the playlists* could delete the originals.
+- Nothing is removed when all source files are missing. Before, changing the file name pattern while the source drive was unplugged removed every copy.
+- Nothing is removed while a selected playlist no longer exists.
+- When a phone stops answering, the sync stops with an error. Before, its folders could look empty and the sync record could be lost.
+- Files a phone refuses to delete are reported as errors, not as removed.
+
+**Fixes**
+- Folders and files starting with `#` (for example the artist `#1 Dads`) are now remembered in the sync record, and players no longer skip them in `.m3u8` files.
+- With *Only files copied by Playlist Sync* off, copies left in the old folder after changing the fixed folder in the file name pattern are now removed.
+- The free space check counts the room a replaced file needs while the old one is still there.
+- Cover files are read only in *Replace only if tags differ* mode, which speeds up the other modes. After switching to that mode, covers are compared by size and date once.
+- *Save as* for album art accepts a name with `.jpg`, `.jpeg` or `.png` instead of adding the extension twice.
+- Cancelling while album art is being looked up no longer gives a report dated 1601.
+
 ## 0.1.2
 **Safety**
 - With *Remove files that are no longer in the playlists* on, a destination folder that contains source files is now refused in both removal modes, not only with *Only files copied by Playlist Sync* off.

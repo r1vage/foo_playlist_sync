@@ -163,17 +163,7 @@ namespace psync {
 			}
 
 			bool readFile(const std::wstring& rel, std::string& out) override {
-				HANDLE h = CreateFileW(longPath(full(rel)).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-				if (h == INVALID_HANDLE_VALUE) return false;
-				LARGE_INTEGER sz;
-				bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart < (64ll << 20);
-				if (ok) {
-					out.resize((size_t)sz.QuadPart);
-					DWORD got = 0;
-					ok = out.empty() || (ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
-				}
-				CloseHandle(h);
-				return ok;
+				return readSmallFile(full(rel), out);
 			}
 
 			bool writeFile(const std::wstring& rel, const std::string& data, bool hidden, std::wstring& err) override {
@@ -241,6 +231,20 @@ namespace psync {
 		if (p.rfind(L"\\\\?\\", 0) == 0) return p;
 		if (p.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + p.substr(2);
 		return L"\\\\?\\" + p;
+	}
+
+	bool readSmallFile(const std::wstring& path, std::string& out) {
+		HANDLE h = CreateFileW(longPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+		if (h == INVALID_HANDLE_VALUE) return false;
+		LARGE_INTEGER sz;
+		bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart < (100ll << 20);
+		if (ok) {
+			out.resize((size_t)sz.QuadPart);
+			DWORD got = 0;
+			ok = out.empty() || (ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
+		}
+		CloseHandle(h);
+		return ok;
 	}
 
 	FILETIME toFileTime(int64_t v) {
