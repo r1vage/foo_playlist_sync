@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "config.h"
 #include "report_dialog.h"
 #include "report_format.h"
 #include "resource.h"
@@ -52,7 +53,7 @@ namespace psync {
 		public:
 			enum { IDD = IDD_REPORT };
 
-			explicit CReportDialog(Report&& r) : m_report(std::move(r)) {}
+			CReportDialog(Report&& r, const pfc::string8& settings) : m_report(std::move(r)), m_settings(settings) {}
 
 			BEGIN_MSG_MAP_EX(CReportDialog)
 				MSG_WM_INITDIALOG(OnInitDialog)
@@ -78,7 +79,7 @@ namespace psync {
 				m_dark.AddDialogWithControls(*this);
 				SetWindowText(m_report.dryRun ? L"Playlist Sync preview" : L"Playlist Sync report");
 				SetDlgItemText(IDC_SUMMARY, reportSummary(m_report).c_str());
-				GetDlgItem(IDC_RUNSYNC).ShowWindow(m_report.dryRun && m_report.fatalError.empty() ? SW_SHOW : SW_HIDE);
+				GetDlgItem(IDC_RUNSYNC).ShowWindow(m_report.dryRun && !m_report.aborted && m_report.fatalError.empty() ? SW_SHOW : SW_HIDE);
 
 				m_list = GetDlgItem(IDC_LIST);
 				m_list.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP | LVS_EX_LABELTIP);
@@ -154,7 +155,11 @@ namespace psync {
 			void OnCloseCmd(UINT, int, CWindow) { DestroyWindow(); }
 
 			void OnRunSync(UINT, int, CWindow) {
-				DestroyWindow();
+				if (m_settings != cfg::fingerprint()) {
+					popup_message::g_show("The settings have changed since this preview, so a sync could do something else than it shows. Run the preview again.", "Playlist Sync");
+					return;
+				}
+				if (!isSyncRunning()) DestroyWindow();
 				startSync(false);
 			}
 
@@ -277,6 +282,7 @@ namespace psync {
 			}
 
 			Report m_report;
+			const pfc::string8 m_settings; // cfg::fingerprint() the run was started with
 			std::vector<size_t> m_view;
 			int m_sortCol = -1;
 			bool m_sortAsc = true;
@@ -287,8 +293,8 @@ namespace psync {
 		};
 	}
 
-	void showReportDialog(Report&& report) {
-		auto dlg = new CReportDialog(std::move(report));
+	void showReportDialog(Report&& report, const pfc::string8& settings) {
+		auto dlg = new CReportDialog(std::move(report), settings);
 		if (!dlg->Create(core_api::get_main_window())) delete dlg;
 	}
 }

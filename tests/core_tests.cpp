@@ -722,7 +722,13 @@ public:
 	bool rootExists = true;
 	uint64_t freeBytes = 1ull << 40;
 	int uploads = 0;
+	int failedUploads = 0;
 	std::wstring deadFolder; // the device stops answering when this folder is read
+	int dieAfterUploads = -1; // the connection is lost for copies after this many
+	bool gone = false;        // ...and responding() says so
+	std::string stateAtLastUpload;
+
+	bool responding() override { return !gone; }
 
 	std::wstring describe() const override { return L"mem://test"; }
 	bool openRoot(bool create, bool& missing, std::wstring&) override {
@@ -746,9 +752,11 @@ public:
 		for (std::wstring d = relDir; !d.empty(); d = parentRel(d)) dirs[pathKey(d)] = d;
 		return true;
 	}
-	bool copyIn(const std::wstring& src, uint64_t, const std::wstring& rel, bool, const CopyTimes&, CopyProgress&, bool& aborted, std::wstring&) override {
+	bool copyIn(const std::wstring& src, uint64_t, const std::wstring& rel, bool, const CopyTimes&, CopyProgress&, bool& aborted, std::wstring& err) override {
 		aborted = false;
+		if (dieAfterUploads >= 0 && uploads >= dieAfterUploads) { gone = true; ++failedUploads; err = L"lost"; return false; }
 		++uploads;
+		stateAtLastUpload = files.count(pathKey(kManifestName)) ? files[pathKey(kManifestName)].data : "";
 		files[pathKey(rel)] = File{ rel, readFile_(src) };
 		return true;
 	}
@@ -860,6 +868,282 @@ static void testDeviceStopsAnswering() {
 	Report r2 = runMem(fs, o, { files[0] });
 	CHECK(r2.fatalError.empty());
 	CHECK(fs.files[pathKey(kManifestName)].data == state);
+}
+
+static void testLostConnectionKeepsRecord() {
+	std::printf("a lost connection stops the sync and keeps the record\n");
+	Fixture fx(L"lost");
+	std::vector<SourceFile> files;
+	for (int i = 0; i < 6; ++i) {
+		const std::wstring n = L"f" + std::to_wstring(i) + L".mp3";
+		writeFile(fx.src + L"\\" + n, "x");
+		files.push_back(fx.file(n.c_str(), n.c_str()));
+	}
+	MemFs fs;
+	fs.dieAfterUploads = 3;
+	Report r = runMem(fs, fx.opts(), files);
+	CHECK(!r.fatalError.empty());
+	CHECK(r.count(Action::Added) == 3);
+	CHECK(fs.failedUploads == 1); // the other files aren't tried
+	CHECK(fs.files[pathKey(kManifestName)].data.find("f2.mp3\t") != std::string::npos);
+	CHECK(fs.files[pathKey(kManifestName)].data.find("f3.mp3\t") == std::string::npos);
+
+	// The state is also saved now and then while copying.
+	MemFs fs2;
+	Options o = fx.opts();
+	o.stateSaveMs = 0;
+	runMem(fs2, o, files);
+	CHECK(fs2.stateAtLastUpload.find("f4.mp3\t") != std::string::npos);
+
+	// Lost between deleting the old state file and renaming the new one: the complete temp file is used.
+	const std::wstring tmp = std::wstring(kManifestName) + kTempSuffix;
+	const std::string state = fs2.files[pathKey(kManifestName)].data;
+	fs2.files.erase(pathKey(kManifestName));
+	fs2.files[pathKey(tmp)] = MemFs::File{ tmp, state };
+	o.removeOrphans = true;
+	Report r3 = runMem(fs2, o, { files[0] });
+	CHECK(r3.count(Action::Removed) == 5);
+}
+
+static void testNeverTouchesOriginals() {
+	std::printf("safety: originals inside the destination are never replaced or removed\n");
+	Fixture fx(L"originals");
+	writeFile(fx.src + L"\\in\\x.mp3", "new rip");
+	writeFile(fx.src + L"\\Artist\\01.mp3", "the original");
+	writeFile(fx.src + L"\\Artist\\02.mp3", "another");
+	Options o = fx.opts();
+	o.destRoot = fx.src; // removal is off
+	for (bool dry : { true, false }) {
+		o.dryRun = dry;
+		Report r = run(o, { fx.file(L"in\\x.mp3", L"Artist\\01.mp3") });
+		CHECK(r.count(Action::Replaced) == 0 && r.count(Action::Error) == 1);
+		CHECK(readFile(fx.src + L"\\Artist\\01.mp3") == "the original");
+	}
+	// Copies made by an earlier sync can still be updated there.
+	run(o, { fx.file(L"in\\x.mp3", L"Sync\\x.mp3") });
+	writeFile(fx.src + L"\\in\\x.mp3", "a longer new rip");
+	CHECK(run(o, { fx.file(L"in\\x.mp3", L"Sync\\x.mp3") }).count(Action::Replaced) == 1);
+	// A source that is its own destination and was retagged since is not a problem.
+	run(o, { fx.file(L"Artist\\02.mp3", L"Artist\\02.mp3") });
+	setMtime(fx.src + L"\\Artist\\02.mp3", 86400);
+	Report self = run(o, { fx.file(L"Artist\\02.mp3", L"Artist\\02.mp3") });
+	CHECK(self.count(Action::Skipped) == 1 && self.count(Action::Error) == 0);
+
+	// A link inside the destination that leads to the library, sources given by their real path.
+	CreateDirectoryW(fx.dst.c_str(), nullptr);
+	const std::wstring link = fx.dst + L"\\Music";
+	_wsystem((L"mklink /J \"" + link + L"\" \"" + fx.src + L"\\Artist\" >nul").c_str());
+	CHECK(exists(link + L"\\01.mp3"));
+	Options l = fx.opts();
+	l.removeOrphans = true;
+	run(l, { fx.file(L"Artist\\01.mp3", L"Music\\01.mp3"), fx.file(L"Artist\\02.mp3", L"Music\\02.mp3") });
+	Report r2 = run(l, { fx.file(L"Artist\\02.mp3", L"Music\\02.mp3") });
+	CHECK(r2.count(Action::Removed) == 0);
+	CHECK(readFile(fx.src + L"\\Artist\\01.mp3") == "the original");
+	Report r3 = run(l, { fx.file(L"in\\x.mp3", L"Music\\01.mp3") });
+	CHECK(r3.count(Action::Error) == 1);
+	CHECK(readFile(fx.src + L"\\Artist\\01.mp3") == "the original");
+
+	// The same with a state file of version 0.2.0, which doesn't tell adopted files from copied ones.
+	const std::wstring state = fx.dst + L"\\.playlist_sync";
+	DeleteFileW(state.c_str());
+	writeFile(state, "#playlist_sync manifest 1\nMusic\\01.mp3\t12\t1\t0000000000000001\t0000000000000001\n");
+	Report r4 = run(l, { fx.file(L"in\\x.mp3", L"x.mp3") });
+	CHECK(r4.count(Action::Removed) == 0 && r4.count(Action::Error) == 1);
+	CHECK(readFile(fx.src + L"\\Artist\\01.mp3") == "the original");
+	RemoveDirectoryW(link.c_str());
+}
+
+static void testRefusesSourceThroughShare() {
+	std::printf("removal: refuses the source folder reached through a network share\n");
+	Fixture fx(L"share");
+	writeFile(fx.src + L"\\lib\\a.mp3", "a");
+	std::wstring unc = L"\\\\localhost\\" + fx.src;
+	unc[unc.find(L':')] = L'$';
+	if (!exists(unc)) { std::printf("  skipped: no administrative share\n"); return; }
+	Options o = fx.opts();
+	o.removeOrphans = true;
+	SourceFile viaShare = fx.file(L"", L"Artist\\a.mp3");
+	viaShare.sourcePath = unc + L"\\lib\\a.mp3";
+	o.destRoot = fx.src;
+	CHECK(!run(o, { viaShare }).fatalError.empty());
+	o.destRoot = unc;
+	CHECK(!run(o, { fx.file(L"lib\\a.mp3", L"Artist\\a.mp3") }).fatalError.empty());
+	o.destRoot = fx.dst; // not inside
+	CHECK(run(o, { viaShare }).fatalError.empty());
+}
+
+static void testAdoptedFilesStay() {
+	std::printf("remove orphans (managed only) leaves files that were there before\n");
+	Fixture fx(L"adopted");
+	writeFile(fx.src + L"\\a.mp3", "a");
+	writeFile(fx.src + L"\\b.mp3", "b");
+	for (auto policy : { ExistingPolicy::Never, ExistingPolicy::SizeOrDate }) {
+		removeTree(fx.dst);
+		writeFile(fx.dst + L"\\a.mp3", policy == ExistingPolicy::Never ? "users own" : "a");
+		Options o = fx.opts();
+		o.policy = policy;
+		o.removeOrphans = true;
+		o.preserveTimestamps = false;
+		setMtime(fx.src + L"\\a.mp3", 0);
+		FILETIME c, m; getTimes(fx.src + L"\\a.mp3", c, m);
+		HANDLE h = CreateFileW((fx.dst + L"\\a.mp3").c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+		SetFileTime(h, nullptr, nullptr, &m);
+		CloseHandle(h);
+		CHECK(run(o, { fx.file(L"a.mp3", L"a.mp3"), fx.file(L"b.mp3", L"b.mp3") }).count(Action::Skipped) == 1);
+		CHECK(run(o, { fx.file(L"b.mp3", L"b.mp3") }).count(Action::Removed) == 0);
+		CHECK(exists(fx.dst + L"\\a.mp3"));
+		o.removeOnlyManaged = false; // "everything" still means everything
+		CHECK(run(o, { fx.file(L"b.mp3", L"b.mp3") }).count(Action::Removed) == 1);
+		CHECK(!exists(fx.dst + L"\\a.mp3"));
+	}
+}
+
+static void testNeverDoesNotVouchForContent() {
+	std::printf("files skipped by never-replace are compared after a mode change\n");
+	Fixture fx(L"nevermode");
+	writeFile(fx.src + L"\\a.mp3", "new");
+	const std::vector<SourceFile> files{ fx.file(L"a.mp3", L"a.mp3", 7, 7) };
+	for (auto policy : { ExistingPolicy::TagsOnly, ExistingPolicy::SizeOrDate }) {
+		removeTree(fx.dst);
+		writeFile(fx.dst + L"\\a.mp3", "OLD");
+		setMtime(fx.dst + L"\\a.mp3", -86400 * 30);
+		Options o = fx.opts();
+		o.policy = ExistingPolicy::Never;
+		run(o, files);
+		run(o, files);
+		o.policy = policy;
+		Report r = run(o, files, {}, [](const std::wstring&, uint64_t& tag, uint64_t& tech) { tag = tech = 5; return true; });
+		CHECK(r.count(Action::Replaced) == 1);
+		CHECK(readFile(fx.dst + L"\\a.mp3") == "new");
+	}
+}
+
+static void testMissingSourceWithNewName() {
+	std::printf("one source drive unplugged and pattern changed keeps its copies\n");
+	Fixture fx(L"partmissing");
+	for (bool managed : { true, false }) for (bool oldState : { false, true }) {
+		removeTree(fx.dst);
+		writeFile(fx.src + L"\\a.mp3", "a");
+		writeFile(fx.src + L"\\b.mp3", "b");
+		writeFile(fx.src + L"\\c.mp3", "c");
+		writeFile(fx.src + L"\\cover.jpg", "img");
+		Options o = fx.opts();
+		o.removeOrphans = true;
+		o.removeOnlyManaged = managed;
+		run(o, { fx.file(L"a.mp3", L"X\\a.mp3"), fx.file(L"cover.jpg", L"X\\folder.jpg"), fx.file(L"b.mp3", L"Z\\b.mp3"), fx.file(L"c.mp3", L"Z\\c.mp3") });
+		if (oldState) { // cut the columns that 0.2.0 didn't write
+			std::string s = readFile(fx.dst + L"\\.playlist_sync"), out;
+			for (size_t p = 0, e; p < s.size(); p = e + 1) {
+				e = s.find('\n', p);
+				std::string line = s.substr(p, e - p);
+				if (line[0] != '#') line = line.substr(0, line.rfind('\t', line.rfind('\t') - 1));
+				out += line + "\n";
+			}
+			DeleteFileW((fx.dst + L"\\.playlist_sync").c_str());
+			writeFile(fx.dst + L"\\.playlist_sync", out);
+		}
+		DeleteFileW((fx.src + L"\\a.mp3").c_str());
+		const std::vector<SourceFile> renamed{ fx.file(L"a.mp3", L"Y\\a.mp3"), fx.file(L"b.mp3", L"Y\\b.mp3") };
+		Report r = run(o, renamed);
+		CHECK(exists(fx.dst + L"\\X\\a.mp3"));
+		CHECK(exists(fx.dst + L"\\X\\folder.jpg"));
+		CHECK(exists(fx.dst + L"\\Y\\b.mp3"));
+		if (!oldState) CHECK(r.count(Action::Removed) == 2); // other files are still tidied up
+		// The drive is back: the old copy goes as usual.
+		writeFile(fx.src + L"\\a.mp3", "a");
+		run(o, renamed);
+		CHECK(exists(fx.dst + L"\\Y\\a.mp3"));
+		CHECK(!exists(fx.dst + L"\\X"));
+	}
+
+	// A track whose tags aren't loaded has no name at all.
+	Options o = fx.opts();
+	o.removeOrphans = true;
+	SourceFile pending = fx.file(L"a.mp3", L"");
+	pending.error = L"no tags";
+	pending.keepCopy = true;
+	run(o, { pending, fx.file(L"b.mp3", L"Y\\b.mp3") });
+	CHECK(exists(fx.dst + L"\\Y\\a.mp3"));
+
+	// Covers alone don't count as "something could be synced".
+	SourceFile cover = fx.file(L"cover.jpg", L"Q\\folder.jpg");
+	cover.isCover = true;
+	CHECK(!run(o, { cover, fx.file(L"gone.mp3", L"Q\\gone.mp3") }).fatalError.empty());
+	CHECK(exists(fx.dst + L"\\Y\\a.mp3"));
+}
+
+static void testDeadEntryDoesNotBlock() {
+	std::printf("a dead playlist entry doesn't block a file of the same name\n");
+	Fixture fx(L"deadentry");
+	writeFile(fx.src + L"\\live.mp3", "live");
+	Report r = run(fx.opts(), { fx.file(L"dead.mp3", L"a.mp3"), fx.file(L"live.mp3", L"a.mp3") });
+	CHECK(r.count(Action::Added) == 1 && r.count(Action::Error) == 1);
+	CHECK(readFile(fx.dst + L"\\a.mp3") == "live");
+}
+
+static void testUnknownTagsDontRecopy() {
+	std::printf("tags-only: unknown source tags fall back to size and date\n");
+	Fixture fx(L"notags");
+	writeFile(fx.src + L"\\a.mp3", "a");
+	Options o = fx.opts();
+	o.policy = ExistingPolicy::TagsOnly;
+	DestTagReader reader = [](const std::wstring&, uint64_t& tag, uint64_t& tech) { tag = tech = 5; return true; };
+	const std::vector<SourceFile> files{ fx.file(L"a.mp3", L"a.mp3", 0, 0) };
+	run(o, files, {}, reader);
+	CHECK(run(o, files, {}, reader).count(Action::Skipped) == 1);
+}
+
+static void testLongNames() {
+	std::printf("long file names\n");
+	Fixture fx(L"longnames");
+	writeFile(fx.src + L"\\a.mp3", "a");
+	for (const std::wstring& stem : { std::wstring(251, L'n'), std::wstring(251, L'\x0416') }) {
+		const std::wstring name = stem + L".mp3";
+		for (const char* data : { "a", "changed" }) {
+			writeFile(fx.src + L"\\a.mp3", data);
+			Report r = run(fx.opts(), { fx.file(L"a.mp3", name.c_str()) });
+			CHECK(r.count(Action::Error) == 0 && r.count(Action::Skipped) == 0);
+		}
+	}
+	CHECK(tempRel(L"A\\b.mp3") == L"A\\b.mp3.psync-tmp");
+	CHECK(tempRel(L"b.mp3") == L"b.mp3.psync-tmp");
+}
+
+static void testLocalDestinationErrors() {
+	std::printf("local destination: errors are not \"missing\"\n");
+	Fixture fx(L"localfs");
+	CreateDirectoryW(fx.dst.c_str(), nullptr);
+	auto fs = createLocalFs(fx.dst);
+	bool missing = false;
+	std::wstring err;
+	CHECK(fs->openRoot(false, missing, err) && !missing);
+	CHECK(!fs->stat(L"no\\such.mp3").exists);
+	RemoveDirectoryW(fx.dst.c_str()); // like an unplugged drive
+	bool threw = false;
+	try { fs->stat(L"no\\such.mp3"); } catch (std::runtime_error const&) { threw = true; }
+	CHECK(threw);
+	CHECK(!fs->responding());
+
+	CHECK(!createLocalFs(L"Music")->openRoot(false, missing, err)); // would depend on the current folder
+	wchar_t cwd[MAX_PATH];
+	GetCurrentDirectoryW(MAX_PATH, cwd);
+	auto drive = createLocalFs(std::wstring(cwd, 2));
+	CHECK(drive->openRoot(false, missing, err) && drive->describe() == std::wstring(cwd, 2));
+
+	// A file that turns up between comparing and copying is not overwritten.
+	writeFile(fx.src + L"\\a.mp3", "new");
+	writeFile(fx.dst + L"\\a.mp3", "old");
+	struct NoProgress : CopyProgress { bool abortRequested() override { return false; } void setFileProgress(double) override {} } progress;
+	bool aborted = false;
+	CHECK(!fs->copyIn(fx.src + L"\\a.mp3", 3, L"a.mp3", false, CopyTimes{}, progress, aborted, err));
+	CHECK(readFile(fx.dst + L"\\a.mp3") == "old");
+
+	// Read-only and hidden don't carry over from the source, so the copy can be replaced and removed later.
+	SetFileAttributesW((fx.src + L"\\a.mp3").c_str(), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN);
+	CHECK(fs->copyIn(fx.src + L"\\a.mp3", 3, L"a.mp3", true, CopyTimes{}, progress, aborted, err));
+	CHECK(readFile(fx.dst + L"\\a.mp3") == "new");
+	CHECK(!(GetFileAttributesW((fx.dst + L"\\a.mp3").c_str()) & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN)));
 }
 
 static void testNomedia() {
@@ -1031,6 +1315,16 @@ int wmain(int argc, wchar_t** argv) {
 	testMtpLikeDestination();
 	testDeviceStopsAnswering();
 	testNomedia();
+	testLostConnectionKeepsRecord();
+	testNeverTouchesOriginals();
+	testRefusesSourceThroughShare();
+	testAdoptedFilesStay();
+	testNeverDoesNotVouchForContent();
+	testMissingSourceWithNewName();
+	testDeadEntryDoesNotBlock();
+	testUnknownTagsDontRecopy();
+	testLongNames();
+	testLocalDestinationErrors();
 
 	removeTree(g_base);
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

@@ -219,6 +219,12 @@ namespace psync {
 				return true;
 			}
 
+			bool responding() override {
+				auto keys = create<IPortableDeviceKeyCollection>(CLSID_PortableDeviceKeyCollection);
+				ComPtr<IPortableDeviceValues> v;
+				return keys && SUCCEEDED(keys->Add(WPD_STORAGE_FREE_SPACE_IN_BYTES)) && SUCCEEDED(m_props->GetValues(m_storageId.c_str(), keys.Get(), &v));
+			}
+
 			DestStat stat(const std::wstring& rel) override {
 				DestStat st;
 				const Child* c = findChild(rel);
@@ -252,6 +258,11 @@ namespace psync {
 				std::shared_ptr<void> file(CreateFileW(longPath(src).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr),
 					[](HANDLE h) { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); });
 				if (file.get() == INVALID_HANDLE_VALUE) { err = L"Couldn't open source: " + sysErrorText(GetLastError()); return false; }
+				LARGE_INTEGER now;
+				if (!GetFileSizeEx(file.get(), &now) || (uint64_t)now.QuadPart != srcSize) {
+					err = L"The source file changed during the sync; sync again to copy it";
+					return false;
+				}
 				ReaderFactory factory = [file]() -> Reader {
 					LARGE_INTEGER zero{};
 					SetFilePointerEx(file.get(), zero, nullptr, FILE_BEGIN);
@@ -551,21 +562,26 @@ namespace psync {
 					parent->children[key] = c;
 				};
 
+				const std::wstring tmpName = tempRel(name);
+				auto dropStaleTmp = [&]() { // left by an interrupted replace
+					auto staleTmp = parent->children.find(pathKey(tmpName));
+					if (staleTmp == parent->children.end()) return;
+					deleteObject(staleTmp->second.id);
+					parent->children.erase(staleTmp);
+				};
+
 				if (existing == parent->children.end()) {
 					if (!upload(parent->id, name, size, factory(), times, progress, aborted, newId, err)) return false;
 					record(newId);
+					dropStaleTmp(); // only now: it may be the only copy of the sync state
 					return true;
 				}
 
 				const std::wstring oldId = existing->second.id;
-				const std::wstring tmpName = name + kTempSuffix;
-				auto staleTmp = parent->children.find(pathKey(tmpName));
-				if (staleTmp != parent->children.end()) {
-					deleteObject(staleTmp->second.id);
-					parent->children.erase(staleTmp);
-				}
+				dropStaleTmp();
 				std::wstring tmpId;
 				if (!upload(parent->id, tmpName, size, factory(), times, progress, aborted, tmpId, err)) return false;
+				if (tmpId.empty()) { err = L"The device didn't confirm the upload"; return false; } // couldn't be renamed
 				HRESULT hr = deleteObject(oldId);
 				if (FAILED(hr)) {
 					deleteObject(tmpId);
@@ -573,14 +589,16 @@ namespace psync {
 					return false;
 				}
 				parent->children.erase(key);
-				if (!tmpId.empty() && renameObject(tmpId, name)) {
+				if (renameObject(tmpId, name)) {
 					record(tmpId);
 					return true;
 				}
 				// No rename support: the old copy is already gone, upload under the final name.
-				if (!tmpId.empty()) deleteObject(tmpId);
+				Child tmp; tmp.name = tmpName; tmp.id = tmpId; tmp.size = size;
+				parent->children[pathKey(tmpName)] = tmp;
 				if (!upload(parent->id, name, size, factory(), times, progress, aborted, newId, err)) return false;
 				record(newId);
+				dropStaleTmp();
 				return true;
 			}
 

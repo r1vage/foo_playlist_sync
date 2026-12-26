@@ -7,6 +7,8 @@
 #include <helpers/atl-misc.h>
 #include <helpers/DarkMode.h>
 
+#include <algorithm>
+
 namespace psync {
 
 	namespace {
@@ -144,27 +146,21 @@ namespace psync {
 			void fillPlaylists() {
 				auto selected = cfg::getSelectedPlaylists();
 				auto pm = playlist_manager_v5::get();
-				// Same lookup as startSync: by GUID, else by name when that GUID is gone (playlist deleted and re-created).
-				auto isSelected = [&](const GUID& g, const char* name) {
-					for (auto& s : selected) if (s.guid == g) return true;
-					for (auto& s : selected) if (pm->find_playlist_by_guid(s.guid) == SIZE_MAX && s.name == name) return true;
-					return false;
-				};
-				std::vector<bool> used(selected.size(), false);
+				std::vector<size_t> resolved; // same lookup as startSync
+				for (auto& s : selected) resolved.push_back(cfg::resolvePlaylist(s, selected));
 				const size_t count = pm->get_playlist_count();
 				for (size_t i = 0; i < count; ++i) {
 					pfc::string8 name;
 					pm->playlist_get_name(i, name);
 					cfg::SelectedPlaylist row{ pm->playlist_get_guid(i), name };
-					bool checked = isSelected(row.guid, name);
-					for (size_t s = 0; s < selected.size(); ++s) if (selected[s].guid == row.guid) used[s] = true;
+					const bool checked = std::find(resolved.begin(), resolved.end(), i) != resolved.end();
 					int idx = m_playlistList.InsertItem(m_playlistList.GetItemCount(), pfc::stringcvt::string_wide_from_utf8(name));
 					m_playlistList.SetCheckState(idx, checked);
 					m_rows.push_back(row);
 				}
 				// Selected playlists that were deleted: list them so the user can see and untick them.
 				for (size_t s = 0; s < selected.size(); ++s) {
-					if (used[s] || pm->find_playlist(selected[s].name) != SIZE_MAX) continue;
+					if (resolved[s] != SIZE_MAX) continue;
 					pfc::string8 label = selected[s].name;
 					label << " (missing)";
 					int idx = m_playlistList.InsertItem(m_playlistList.GetItemCount(), pfc::stringcvt::string_wide_from_utf8(label));

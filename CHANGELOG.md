@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+**Safety**
+- Originals are never overwritten when the destination contains the library or a link that leads there. Before, this was only checked with *Remove files that are no longer in the playlists* on, and links inside the destination weren't checked at all.
+- A destination that contains the source files is now also recognized through a network share (`\\server\share` and `C:\...` for the same folder).
+- Changing the file name pattern while some source files are missing no longer removes their copies. If the sync record comes from an older version, old copies are kept until no source file is missing.
+- *Only files copied by Playlist Sync* no longer removes files that were on the destination before. Files that an older version already recorded still count as copied.
+- *Never replace* could be saved as *Replace only if tags differ*, and could stay active after choosing another mode, because the three choices weren't exclusive. Please check this setting once.
+- Nothing is removed while a selected playlist is empty. A deleted playlist is no longer silently replaced by another one with the same name.
+- A cover that can't be read at the moment is no longer removed from the destination.
+- When the destination stops answering, the sync stops and keeps the record of what was copied. An unreachable network or USB drive no longer looks like an empty one.
+- Copies are written to the disk before they replace the old file.
+- A source file that grows during a sync to a phone is reported instead of being cut short.
+- *Sync now* in a preview is refused when the settings have changed since.
+- `E:` as destination now means the whole drive, and relative paths are refused.
+
+**Fixes**
+- Files skipped by *Never replace* are properly compared after switching to another mode.
+- Tracks whose tags foobar2000 hasn't loaded are reported instead of being copied to `Unknown Artist`.
+- File names longer than 245 characters can be copied.
+- A playlist entry whose file is gone no longer blocks another file with the same destination name.
+- An album stored as one file with an embedded cue sheet appears once in `.m3u8` files instead of once per track.
+
 ## 0.2.0
 **Safety**
 - The check that refuses a destination containing source files now also recognizes the folder through another path, such as a junction or a mapped drive. Before, *Remove files that are no longer in the playlists* could delete the originals.

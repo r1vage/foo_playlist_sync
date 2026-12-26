@@ -33,11 +33,12 @@ BEGIN
     GROUPBOX        "When the file already exists on the destination",IDC_STATIC,133,47,201,88
     CONTROL         "Replace if size or date differs",IDC_POLICY_SIZEDATE,"Button",BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP,140,58,190,10
     CONTROL         "Replace only if tags differ",IDC_POLICY_TAGS,"Button",BS_AUTORADIOBUTTON,140,70,190,10
+    CONTROL         "Never replace (same path and name = identical)",IDC_POLICY_NEVER,"Button",BS_AUTORADIOBUTTON,140,119,190,10
+    // The three radio buttons must stay together: the next WS_GROUP or LTEXT ends their group.
     CONTROL         "Also replace re-encoded files (codec, bitrate, length)",IDC_COMPARE_TECH,"Button",BS_AUTOCHECKBOX | WS_GROUP | WS_TABSTOP,150,82,180,10
     LTEXT           "Ignore tags:",IDC_IGNORE_TAGS_LABEL,150,95,42,8
     EDITTEXT        IDC_IGNORE_TAGS,194,93,134,12,ES_AUTOHSCROLL
     LTEXT           "Separate with ;  * = wildcard. ReplayGain ignored.",IDC_IGNORE_TAGS_HINT,150,107,180,8
-    CONTROL         "Never replace (same path and name = identical)",IDC_POLICY_NEVER,"Button",BS_AUTORADIOBUTTON,140,119,190,10
 
     GROUPBOX        "Options",IDC_STATIC,133,138,201,70
     CONTROL         "Keep original created and modified dates",IDC_PRESERVE_TIMES,"Button",BS_AUTOCHECKBOX | WS_GROUP | WS_TABSTOP,140,149,190,10

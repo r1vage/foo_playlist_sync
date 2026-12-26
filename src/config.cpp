@@ -74,6 +74,32 @@ namespace psync::cfg {
 		return out;
 	}
 
+	size_t resolvePlaylist(const SelectedPlaylist& sp, const std::vector<SelectedPlaylist>& selected) {
+		auto pm = playlist_manager_v5::get();
+		const size_t byGuid = pm->find_playlist_by_guid(sp.guid);
+		if (byGuid != SIZE_MAX) return byGuid;
+		size_t found = SIZE_MAX;
+		for (size_t i = 0, n = pm->get_playlist_count(); i < n; ++i) {
+			pfc::string8 name;
+			pm->playlist_get_name(i, name);
+			if (pfc::stringCompareCaseInsensitive(name, sp.name) != 0) continue;
+			const GUID guid = pm->playlist_get_guid(i);
+			for (auto& other : selected) if (other.guid == guid) return SIZE_MAX; // selected in its own right
+			if (found != SIZE_MAX) return SIZE_MAX;
+			found = i;
+		}
+		return found;
+	}
+
+	pfc::string8 fingerprint() {
+		pfc::string8 s;
+		for (cfg_string* v : { &playlists, &destination, &pattern, &ignoreTags, &playlistSubdir, &artNames, &artDestName }) s << v->get() << "\x1e";
+		for (cfg_bool* v : { &compareTech, &preserveTimestamps, &removeOrphans, &removeOnlyManaged, &writePlaylists, &playlistUnixStyle,
+			&createNomedia, &copyArt, &artEmbedded }) s << (v->get() ? "1" : "0");
+		s << policy.get();
+		return s;
+	}
+
 	void setSelectedPlaylists(const std::vector<SelectedPlaylist>& list) {
 		pfc::string8 all;
 		for (auto& sp : list) {

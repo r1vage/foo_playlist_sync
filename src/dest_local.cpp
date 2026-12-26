@@ -5,6 +5,8 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 
 namespace psync {
 
@@ -18,6 +20,15 @@ namespace psync {
 			DWORD a = GetFileAttributesW(longPath(path).c_str());
 			const DWORD mask = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
 			if (a != INVALID_FILE_ATTRIBUTES && (a & mask)) SetFileAttributesW(longPath(path).c_str(), a & ~mask);
+		}
+
+		// Puts a file's data on the disk, so that a pulled cable can't leave a renamed file without its contents.
+		DWORD flushFile(const std::wstring& path) {
+			HANDLE h = CreateFileW(longPath(path).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			if (h == INVALID_HANDLE_VALUE) return GetLastError();
+			DWORD e = FlushFileBuffers(h) ? 0 : GetLastError();
+			CloseHandle(h);
+			return e == ERROR_INVALID_FUNCTION || e == ERROR_NOT_SUPPORTED ? 0 : e; // some network drives can't
 		}
 
 		struct CopyCtx { CopyProgress* progress; bool aborted = false; };
@@ -40,6 +51,11 @@ namespace psync {
 				rootMissing = false;
 				std::wstring r = m_input;
 				std::replace(r.begin(), r.end(), L'/', L'\\');
+				if (r.size() == 2 && r[1] == L':') r += L'\\'; // Windows takes "E:" for the current folder of that drive
+				if (r.rfind(L"\\\\", 0) != 0 && !(r.size() >= 3 && r[1] == L':' && r[2] == L'\\')) {
+					err = L"The destination must be a full path such as E:\\Music (got " + m_input + L")";
+					return false;
+				}
 				std::vector<wchar_t> full(32768);
 				DWORD n = GetFullPathNameW(r.c_str(), (DWORD)full.size(), full.data(), nullptr);
 				if (n == 0 || n >= full.size()) { err = L"Invalid destination folder: " + m_input; return false; }
@@ -53,7 +69,12 @@ namespace psync {
 					if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { err = L"Destination is not a folder: " + m_root; return false; }
 					return true;
 				}
-				if (!create) { rootMissing = true; return true; }
+				const DWORD openErr = GetLastError();
+				if (!create) {
+					if (openErr == ERROR_FILE_NOT_FOUND || openErr == ERROR_PATH_NOT_FOUND) { rootMissing = true; return true; }
+					err = L"Destination is not available (" + sysErrorText(openErr) + L"): " + m_root;
+					return false;
+				}
 				// Create missing folders below the volume root.
 				wchar_t vol[MAX_PATH + 1] = {};
 				if (!GetVolumePathNameW(m_root.c_str(), vol, MAX_PATH) || !getAttrs(vol, d)) {
@@ -67,6 +88,11 @@ namespace psync {
 				return true;
 			}
 
+			bool responding() override {
+				WIN32_FILE_ATTRIBUTE_DATA d;
+				return getAttrs(m_root + L"\\", d);
+			}
+
 			DestStat stat(const std::wstring& rel) override {
 				DestStat st;
 				WIN32_FILE_ATTRIBUTE_DATA d;
@@ -75,7 +101,12 @@ namespace psync {
 					st.isDir = (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 					st.size = ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
 					st.mtime = toInt64(d.ftLastWriteTime);
+					return st;
 				}
+				const DWORD e = GetLastError();
+				const bool missing = e == ERROR_FILE_NOT_FOUND || e == ERROR_INVALID_NAME || e == ERROR_FILENAME_EXCED_RANGE ||
+					(e == ERROR_PATH_NOT_FOUND && responding()); // also the error of an unplugged drive
+				if (!missing) throw std::runtime_error("The destination couldn't be read (Windows error " + std::to_string(e) + "). Reconnect it and sync again.");
 				return st;
 			}
 
@@ -114,7 +145,7 @@ namespace psync {
 				CopyProgress& progress, bool& aborted, std::wstring& err) override {
 				aborted = false;
 				const std::wstring dst = full(rel);
-				const std::wstring tmp = dst + kTempSuffix;
+				const std::wstring tmp = full(tempRel(rel));
 				clearProtection(tmp);
 				DeleteFileW(longPath(tmp).c_str());
 
@@ -127,11 +158,17 @@ namespace psync {
 					err = L"Copy failed: " + sysErrorText(e);
 					return false;
 				}
+				clearProtection(tmp); // copied from the source
+				if (DWORD e = flushFile(tmp)) {
+					DeleteFileW(longPath(tmp).c_str());
+					err = L"Copy failed: " + sysErrorText(e);
+					return false;
+				}
 				if (replacing) clearProtection(dst);
-				if (!MoveFileExW(longPath(tmp).c_str(), longPath(dst).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+				if (!MoveFileExW(longPath(tmp).c_str(), longPath(dst).c_str(), (replacing ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH)) {
 					DWORD e = GetLastError();
 					DeleteFileW(longPath(tmp).c_str());
-					err = L"Couldn't replace the destination file: " + sysErrorText(e);
+					err = (replacing ? L"Couldn't replace the destination file: " : L"Couldn't create the destination file: ") + sysErrorText(e);
 					return false;
 				}
 				// Set times after the rename: NTFS "tunneling" would otherwise give the new file the old creation time.
@@ -144,8 +181,6 @@ namespace psync {
 					SetFileTime(h, &ct, nullptr, &mt);
 					CloseHandle(h);
 				}
-				DWORD a = GetFileAttributesW(longPath(dst).c_str());
-				if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(longPath(dst).c_str(), a & ~FILE_ATTRIBUTE_READONLY);
 				return true;
 			}
 
@@ -168,14 +203,14 @@ namespace psync {
 
 			bool writeFile(const std::wstring& rel, const std::string& data, bool hidden, std::wstring& err) override {
 				const std::wstring p = full(rel);
-				const std::wstring tmp = p + kTempSuffix;
+				const std::wstring tmp = full(tempRel(rel));
 				HANDLE h = CreateFileW(longPath(tmp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 				if (h == INVALID_HANDLE_VALUE) { err = sysErrorText(GetLastError()); return false; }
 				DWORD written = 0;
 				bool ok = data.empty() || (WriteFile(h, data.data(), (DWORD)data.size(), &written, nullptr) && written == data.size());
 				DWORD e = ok ? 0 : GetLastError();
-				if (ok) FlushFileBuffers(h);
 				CloseHandle(h);
+				if (ok) { e = flushFile(tmp); ok = e == 0; }
 				if (!ok) { DeleteFileW(longPath(tmp).c_str()); err = sysErrorText(e); return false; }
 				clearProtection(p);
 				if (!MoveFileExW(longPath(tmp).c_str(), longPath(p).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -259,6 +294,16 @@ namespace psync {
 	std::wstring parentRel(const std::wstring& rel) {
 		auto pos = rel.find_last_of(L'\\');
 		return pos == std::wstring::npos ? std::wstring() : rel.substr(0, pos);
+	}
+
+	std::wstring tempRel(const std::wstring& rel) {
+		// Names are limited to 255 characters on Windows drives and 255 UTF-8 bytes on Android.
+		const size_t limit = 255 - wcslen(kTempSuffix);
+		std::wstring s = rel;
+		const size_t leaf = s.find_last_of(L'\\') + 1; // 0 when there is no folder
+		while (WideCharToMultiByte(CP_UTF8, 0, s.c_str() + leaf, (int)(s.size() - leaf), nullptr, 0, nullptr, nullptr) > (int)limit) s.pop_back();
+		if (!s.empty() && IS_HIGH_SURROGATE(s.back())) s.pop_back();
+		return s + kTempSuffix;
 	}
 
 	std::wstring sysErrorText(unsigned long code) {

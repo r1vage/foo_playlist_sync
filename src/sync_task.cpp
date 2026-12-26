@@ -142,12 +142,17 @@ namespace psync {
 				if (!m_tempDir.empty()) RemoveDirectoryW(m_tempDir.c_str());
 			}
 
-			bool resolve(const ArtJob& job, abort_callback& abort, SourceFile& out) {
+			// notFound is set only when there certainly is no cover, as opposed to a lookup that failed.
+			bool resolve(const ArtJob& job, abort_callback& abort, SourceFile& out, bool& notFound) {
+				notFound = false;
 				const std::wstring dir = job.audioPath.substr(0, job.audioPath.find_last_of(L'\\'));
-				std::wstring src = findInFolder(dir);
+				bool listed = false;
+				std::wstring src = findInFolder(dir, listed);
+				if (!listed) return false;
 				std::string bytes;
 				std::wstring ext;
-				if (!src.empty() && (!m_s.compareContent || readSmallFile(src, bytes))) {
+				if (!src.empty()) {
+					if (m_s.compareContent && !readSmallFile(src, bytes)) return false;
 					ext = lower(src.substr(src.find_last_of(L'.') + 1));
 					if (ext == L"jpeg") ext = L"jpg";
 				} else if (m_s.embedded) {
@@ -155,19 +160,30 @@ namespace psync {
 						pfc::string8 path = "file://";
 						path << utf8(job.audioPath);
 						auto art = album_art_extractor::g_open(nullptr, path, abort)->query(album_art_ids::cover_front, abort);
-						if (!art.is_valid() || art->get_size() == 0) return false;
+						if (!art.is_valid() || art->get_size() == 0) { notFound = true; return false; }
 						bytes.assign(static_cast<const char*>(art->get_ptr()), art->get_size());
 					} catch (exception_aborted const&) {
 						throw;
+					} catch (exception_album_art_not_found const&) {
+						notFound = true;
+						return false;
+					} catch (exception_album_art_unsupported_format const&) {
+						notFound = true;
+						return false;
+					} catch (exception_album_art_unsupported_entry const&) {
+						notFound = true;
+						return false;
 					} catch (std::exception const&) {
-						return false; // no embedded cover or unsupported format
+						return false;
 					}
 					ext = imageExtFromBytes(bytes);
 					src = writeTemp(bytes, ext, job.audioPath);
 					if (src.empty()) return false;
 				} else {
+					notFound = true;
 					return false;
 				}
+				out.isCover = true;
 				out.sourcePath = src;
 				out.destRel = job.destDir + L"\\" + m_s.destName + L"." + ext;
 				out.tagHash = out.techHash = bytes.empty() ? 0 : fnv1a(bytes.data(), bytes.size()); // 0: unknown
@@ -175,7 +191,8 @@ namespace psync {
 			}
 
 		private:
-			std::wstring findInFolder(const std::wstring& dir) {
+			std::wstring findInFolder(const std::wstring& dir, bool& listed) {
+				listed = true;
 				const std::wstring key = lower(dir);
 				auto cached = m_folderCache.find(key);
 				if (cached != m_folderCache.end()) return cached->second;
@@ -185,8 +202,12 @@ namespace psync {
 				if (h != INVALID_HANDLE_VALUE) {
 					do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) files[lower(fd.cFileName)] = fd.cFileName;
 					while (FindNextFileW(h, &fd));
+					listed = GetLastError() == ERROR_NO_MORE_FILES;
 					FindClose(h);
+				} else {
+					listed = false;
 				}
+				if (!listed) return std::wstring();
 				std::wstring found;
 				for (auto& name : m_s.names) {
 					const std::wstring n = lower(name);
@@ -235,9 +256,9 @@ namespace psync {
 		class SyncProcess : public threaded_process_callback {
 		public:
 			SyncProcess(Options opt, std::vector<SourceFile> files, std::vector<PlaylistOut> playlists, std::vector<std::wstring> ignore,
-				std::vector<std::wstring> warnings, ArtSettings art, std::vector<ArtJob> artJobs)
+				std::vector<std::wstring> warnings, ArtSettings art, std::vector<ArtJob> artJobs, const pfc::string8& settings)
 				: m_opt(std::move(opt)), m_files(std::move(files)), m_playlists(std::move(playlists)), m_ignore(std::move(ignore)),
-				m_warnings(std::move(warnings)), m_art(std::move(art)), m_artJobs(std::move(artJobs)) {}
+				m_warnings(std::move(warnings)), m_art(std::move(art)), m_artJobs(std::move(artJobs)), m_settings(settings) {}
 
 			void run(threaded_process_status& status, abort_callback& abort) override {
 				// MTP destinations use COM (Windows Portable Devices) on this worker thread.
@@ -278,9 +299,10 @@ namespace psync {
 							progress.setProgress(double(i) / m_artJobs.size());
 							progress.setItem(m_artJobs[i].destDir);
 							SourceFile sf;
-							if (art.resolve(m_artJobs[i], abort, sf)) m_files.push_back(std::move(sf));
-							// Source drive missing: the cover can't be looked up, which must not remove its copy.
-							else if (GetFileAttributesW(longPath(m_artJobs[i].audioPath).c_str()) == INVALID_FILE_ATTRIBUTES)
+							bool notFound = false;
+							if (art.resolve(m_artJobs[i], abort, sf, notFound)) m_files.push_back(std::move(sf));
+							// A cover that can't be looked up (source drive missing, file locked) must not lose its copy.
+							else if (!notFound || GetFileAttributesW(longPath(m_artJobs[i].audioPath).c_str()) == INVALID_FILE_ATTRIBUTES)
 								m_opt.keepStems.push_back(m_artJobs[i].destDir + L"\\" + m_art.destName);
 						}
 					}
@@ -296,7 +318,7 @@ namespace psync {
 			void on_done(ctx_t, bool) override {
 				g_running = false;
 				if (cfg::saveLogs) saveLog(m_report);
-				showReportDialog(std::move(m_report));
+				showReportDialog(std::move(m_report), m_settings);
 			}
 
 		private:
@@ -307,6 +329,7 @@ namespace psync {
 			std::vector<std::wstring> m_warnings;
 			ArtSettings m_art;
 			std::vector<ArtJob> m_artJobs;
+			const pfc::string8 m_settings;
 			Report m_report;
 		};
 	}
@@ -414,9 +437,9 @@ namespace psync {
 		std::unordered_map<std::wstring, std::wstring> destBySource;
 
 		auto pm = playlist_manager_v5::get();
+		std::unordered_set<size_t> seenPlaylists;
 		for (auto& sp : selected) {
-			size_t idx = pm->find_playlist_by_guid(sp.guid);
-			if (idx == SIZE_MAX) idx = pm->find_playlist(sp.name);
+			const size_t idx = cfg::resolvePlaylist(sp, selected);
 			if (idx == SIZE_MAX) {
 				// Its files would all count as "no longer in the playlists".
 				opt.removeOrphans = false;
@@ -424,13 +447,23 @@ namespace psync {
 					(cfg::removeOrphans ? L". Nothing was removed from the destination; untick the missing playlist in the preferences to allow it." : L""));
 				continue;
 			}
+			if (!seenPlaylists.insert(idx).second) continue;
 			pfc::string8 name;
 			pm->playlist_get_name(idx, name);
 			metadb_handle_list items;
 			pm->playlist_get_all_items(idx, items);
+			if (items.get_count() == 0) {
+				// Perhaps only for now, e.g. an autoplaylist while the library drive is unplugged.
+				opt.removeOrphans = false;
+				warnings.push_back(L"Playlist is empty: " + wide(name) +
+					(cfg::removeOrphans ? L". Nothing was removed from the destination; untick the empty playlist in the preferences to allow it." : L""));
+				continue;
+			}
 
 			PlaylistOut plOut;
 			plOut.name = wide(name);
+			struct Listed { metadb_handle* handle; size_t index; };
+			std::unordered_map<std::wstring, Listed> listed; // by source file
 			for (t_size i = 0; i < items.get_count(); ++i) {
 				const metadb_handle_ptr& h = items[i];
 				std::wstring destRel, sourcePath;
@@ -454,16 +487,20 @@ namespace psync {
 						if (same != destBySource.end()) {
 							destRel = same->second; // another subsong of a file we already have
 						} else {
-							pfc::string8 rel;
-							formatDestPath(h, script, ext, rel);
-							sf.destRel = wide(rel);
 							metadb_info_container::ptr info;
 							if (h->get_info_ref(info)) {
+								pfc::string8 rel;
+								formatDestPath(h, script, ext, rel);
+								sf.destRel = wide(rel);
 								sf.tagHash = hashTags(info->info(), ignore);
 								sf.techHash = hashTech(info->info());
+								destRel = sf.destRel;
+								destBySource[srcKey] = destRel;
+							} else {
+								// Without tags the pattern would give a wrong name ("Unknown Artist").
+								sf.error = L"foobar2000 hasn't loaded this file's tags. Use Tagging > Reload info from file(s), then sync again";
+								sf.keepCopy = true;
 							}
-							destRel = sf.destRel;
-							destBySource[srcKey] = destRel;
 						}
 					}
 					if (art.enabled && sf.error.empty() && !sf.destRel.empty()) {
@@ -478,6 +515,13 @@ namespace psync {
 					destByHandle[h.get_ptr()] = KnownTrack{ destRel, sourcePath };
 				}
 				if (opt.writePlaylists && !destRel.empty()) {
+					// Another subsong of a file (embedded cue sheet, chapters) that is already listed: players would play the whole
+					// file again. The same track twice is the user's choice and stays.
+					const auto first = listed.emplace(pathKey(sourcePath), Listed{ h.get_ptr(), plOut.tracks.size() });
+					if (!first.second && first.first->second.handle != h.get_ptr()) {
+						plOut.tracks[first.first->second.index].durationSec = -1; // the length of one subsong isn't the file's
+						continue;
+					}
 					PlaylistTrack t;
 					t.destRel = destRel;
 					t.sourcePath = sourcePath;
@@ -493,14 +537,14 @@ namespace psync {
 		}
 
 		if (files.empty() && warnings.size() == selected.size()) {
-			popup_message::g_show("None of the selected playlists exist any more. Check Preferences > Tools > Playlist Sync.", "Playlist Sync");
+			popup_message::g_show("The selected playlists are empty or don't exist any more. Check Preferences > Tools > Playlist Sync.", "Playlist Sync");
 			return;
 		}
 
 		g_running = true;
 		try {
 			auto cb = fb2k::service_new<SyncProcess>(std::move(opt), std::move(files), std::move(playlists), std::move(ignore), std::move(warnings),
-				std::move(art), std::move(artJobs));
+				std::move(art), std::move(artJobs), cfg::fingerprint());
 			threaded_process::get()->run_modeless(cb,
 				threaded_process::flag_show_progress_dual | threaded_process::flag_show_item | threaded_process::flag_show_abort |
 				threaded_process::flag_show_minimize,

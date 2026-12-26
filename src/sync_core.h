@@ -35,6 +35,7 @@ namespace psync {
 		std::vector<std::wstring> keepStems;
 		// Identifies how tagHash is computed (the ignore list). Tag hashes stored under another value aren't trusted.
 		uint64_t tagScheme = 0;
+		uint64_t stateSaveMs = 120'000;  // how often the sync state is saved while copying, so a lost connection costs little
 	};
 
 	struct SourceFile {
@@ -43,6 +44,8 @@ namespace psync {
 		uint64_t tagHash = 0;
 		uint64_t techHash = 0;
 		std::wstring error;       // non-empty: track could not be prepared (e.g. not a local file)
+		bool keepCopy = false;    // with error: temporary, so a copy made by an earlier sync must stay
+		bool isCover = false;     // album cover, not a track
 	};
 
 	struct PlaylistTrack {

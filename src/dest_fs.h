@@ -44,7 +44,10 @@ namespace psync {
 		// is not an error: rootMissing is set and the destination behaves as empty.
 		virtual bool openRoot(bool create, bool& rootMissing, std::wstring& err) = 0;
 
-		// Throws std::runtime_error when the device doesn't answer (MTP); "doesn't exist" must be certain. The same goes
+		// After an error: whether the destination is still there at all.
+		virtual bool responding() = 0;
+
+		// Throws std::runtime_error when the device doesn't answer; "doesn't exist" must be certain. The same goes
 		// for every other call that has to look into a folder.
 		virtual DestStat stat(const std::wstring& rel) = 0;
 
@@ -53,7 +56,8 @@ namespace psync {
 
 		virtual bool ensureDir(const std::wstring& relDir, std::wstring& err) = 0;
 
-		// Copies a local file to rel. Must never leave a partial file under the final name.
+		// Copies a local file to rel. Must never leave a partial file under the final name; on MTP a new file relies on
+		// the device dropping an incomplete upload. When not replacing, an existing file is an error.
 		virtual bool copyIn(const std::wstring& srcPath, uint64_t srcSize, const std::wstring& rel, bool replacing,
 			const CopyTimes& times, CopyProgress& progress, bool& aborted, std::wstring& err) = 0;
 
@@ -94,6 +98,7 @@ namespace psync {
 
 	// Shared helpers.
 	constexpr const wchar_t* kTempSuffix = L".psync-tmp"; // files being written; renamed when complete
+	std::wstring tempRel(const std::wstring& rel); // rel + kTempSuffix, shortened to stay a valid file name
 	std::wstring sysErrorText(unsigned long code);
 	std::wstring parentRel(const std::wstring& rel);
 	std::wstring longPath(const std::wstring& path); // \\?\ form, lifts the 260 character limit

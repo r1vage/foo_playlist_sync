@@ -35,6 +35,10 @@ namespace psync::cfg {
 		pfc::string8 name;
 	};
 	std::vector<SelectedPlaylist> getSelectedPlaylists();
+	// Index of the playlist a selection refers to, or SIZE_MAX: by GUID, else by name when that GUID is gone (playlist
+	// deleted and re-created). The name must be unambiguous, or another playlist would silently take its place.
+	size_t resolvePlaylist(const SelectedPlaylist& sp, const std::vector<SelectedPlaylist>& selected);
+	pfc::string8 fingerprint(); // all settings that affect a sync, to tell whether they changed
 	void setSelectedPlaylists(const std::vector<SelectedPlaylist>& list);
 
 	extern const GUID guidPreferencesPage;

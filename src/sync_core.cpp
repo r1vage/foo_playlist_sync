@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <exception>
+#include <memory>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -22,12 +24,21 @@ namespace psync {
 		constexpr const wchar_t* kTagSchemeKey = L"#tagscheme\t"; // a comment line to older versions
 		constexpr const wchar_t* kManifestColumns = L"# destination\tsource size\tsource mtime\ttag hash\ttech hash";
 
+		enum class Origin {
+			Unknown, // recorded by 0.2.0 or older, which didn't tell the two apart
+			Copied,  // written by us
+			Adopted, // was there already and counted as identical
+		};
+
 		struct ManifestEntry {
 			std::wstring destRel;
 			uint64_t srcSize = 0;
 			int64_t srcMtime = 0;
 			uint64_t tagHash = 0;
 			uint64_t techHash = 0;
+			// Two more columns that older versions ignore (the column comment is left as is: they'd read a new one as a file).
+			Origin origin = Origin::Unknown;
+			uint64_t srcHash = 0; // sourceHash() of the source path; 0 if unknown
 		};
 		using Manifest = std::unordered_map<std::wstring, ManifestEntry>; // keyed by pathKey(destRel)
 
@@ -52,11 +63,43 @@ namespace psync {
 			return st;
 		}
 
+		// Identifies a source file in the sync state without writing the PC's folder names to the device.
+		uint64_t sourceHash(const std::wstring& path) {
+			const std::wstring key = pathKey(path);
+			return fnv1a(key.data(), key.size() * sizeof(wchar_t)) | 1; // never 0
+		}
+
+		bool hasExtension(const std::wstring& rel, std::initializer_list<const wchar_t*> exts) {
+			const size_t dot = rel.find_last_of(L'.');
+			return dot != std::wstring::npos && std::any_of(exts.begin(), exts.end(), [&](const wchar_t* e) { return _wcsicmp(rel.c_str() + dot, e) == 0; });
+		}
+
+		HANDLE openForQuery(const std::wstring& path) {
+			return CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+		}
+
+		// Volume serial and file index: the same for one folder or file whichever path or server name leads to it.
+		struct FileId {
+			uint64_t index = 0;
+			DWORD volume = 0;
+			bool operator==(const FileId& o) const { return index && index == o.index && volume == o.volume; }
+		};
+
+		FileId fileId(const std::wstring& path) {
+			FileId id;
+			HANDLE h = openForQuery(path);
+			if (h == INVALID_HANDLE_VALUE) return id;
+			BY_HANDLE_FILE_INFORMATION i;
+			if (GetFileInformationByHandle(h, &i)) { id.index = ((uint64_t)i.nFileIndexHigh << 32) | i.nFileIndexLow; id.volume = i.dwVolumeSerialNumber; }
+			CloseHandle(h);
+			return id;
+		}
+
 		// Comparison key of a folder's real location, so that junctions, mapped and subst drives match the folder they
 		// lead to. A folder that can't be opened keeps the path as given.
 		std::wstring realDirKey(const std::wstring& dir) {
 			std::wstring real = longPath(dir);
-			HANDLE h = CreateFileW(real.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+			HANDLE h = openForQuery(real);
 			if (h != INVALID_HANDLE_VALUE) {
 				std::vector<wchar_t> buf(32768);
 				const DWORD n = GetFinalPathNameByHandleW(h, buf.data(), (DWORD)buf.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
@@ -66,6 +109,35 @@ namespace psync {
 			if (real.back() != L'\\') real += L'\\';
 			return pathKey(real);
 		}
+
+		// Whether folders lie in a root folder, also when the two are reached through different names (a share and its local
+		// path, two names of one server).
+		// shortcut: a share that starts below the root can't be followed up to it; ask the server for the share's path if that matters.
+		class RootCheck {
+		public:
+			explicit RootCheck(const std::wstring& root) : m_key(pathKey(root) + L"\\"), m_realKey(realDirKey(root + L"\\")), m_id(fileId(longPath(root + L"\\"))) {}
+
+			// The folder's real location is below the root's.
+			bool containsReal(const std::wstring& dir) { return below(realDirKey(dir)); }
+			// As written or by real location: a link inside the root may lead out to the sources.
+			bool contains(const std::wstring& dir) { return pathKey(dir).rfind(m_key, 0) == 0 || containsReal(dir); }
+
+		private:
+			bool below(const std::wstring& dir) { // a realDirKey: "\\?\...\", ends with a backslash
+				if (dir.rfind(m_realKey, 0) == 0) return true;
+				auto known = m_known.find(dir);
+				if (known != m_known.end()) return known->second;
+				bool in = fileId(dir) == m_id;
+				const size_t parent = dir.find_last_of(L'\\', dir.size() - 2);
+				const size_t top = dir.rfind(L"\\\\?\\UNC\\", 0) == 0 ? dir.find(L'\\', dir.find(L'\\', 8) + 1) : dir.find(L'\\', 4); // end of the drive or share
+				if (!in && parent != std::wstring::npos && top != std::wstring::npos && parent >= top) in = below(dir.substr(0, parent + 1));
+				return m_known[dir] = in;
+			}
+
+			std::wstring m_key, m_realKey;
+			FileId m_id;
+			std::unordered_map<std::wstring, bool> m_known;
+		};
 
 		std::string toUtf8(const std::wstring& w) {
 			if (w.empty()) return {};
@@ -92,7 +164,11 @@ namespace psync {
 		// forget every file an earlier sync copied.
 		bool loadManifest(DestFs& fs, Manifest& m, uint64_t& tagScheme) {
 			std::string raw;
-			if (!fs.readFile(kManifestName, raw)) return !fs.stat(kManifestName).exists;
+			if (!fs.readFile(kManifestName, raw)) {
+				if (fs.stat(kManifestName).exists) return false;
+				// The connection was lost between deleting the old state and renaming the new one (MTP). Only a complete one counts.
+				if (!fs.readFile(std::wstring(kManifestName) + kTempSuffix, raw) || raw.empty() || raw.back() != '\n') return true;
+			}
 			std::wstring text = fromUtf8(raw);
 			size_t pos = 0;
 			bool first = true;
@@ -124,6 +200,10 @@ namespace psync {
 				e.srcMtime = _wcstoi64(f[2].c_str(), nullptr, 10);
 				e.tagHash = _wcstoui64(f[3].c_str(), nullptr, 16);
 				e.techHash = _wcstoui64(f[4].c_str(), nullptr, 16);
+				if (f.size() >= 7) {
+					e.origin = f[5] == L"copied" ? Origin::Copied : f[5] == L"adopted" ? Origin::Adopted : Origin::Unknown;
+					e.srcHash = _wcstoui64(f[6].c_str(), nullptr, 16);
+				}
 				m[pathKey(e.destRel)] = std::move(e);
 			}
 			return true;
@@ -139,7 +219,8 @@ namespace psync {
 			text += std::wstring(L"\n") + kManifestColumns + L"\n";
 			for (auto e : sorted) {
 				text += e->destRel + L"\t" + std::to_wstring(e->srcSize) + L"\t" + std::to_wstring(e->srcMtime) + L"\t" +
-					hex64(e->tagHash) + L"\t" + hex64(e->techHash) + L"\n";
+					hex64(e->tagHash) + L"\t" + hex64(e->techHash) + L"\t" +
+					(e->origin == Origin::Copied ? L"copied" : e->origin == Origin::Adopted ? L"adopted" : L"-") + L"\t" + hex64(e->srcHash) + L"\n";
 			}
 			return fs.writeFile(kManifestName, toUtf8(text), true, err);
 		}
@@ -383,6 +464,7 @@ namespace psync {
 		std::unordered_set<std::wstring> presentAfterSync;     // destKeys that will exist when we're done (for playlists)
 		std::vector<PlanItem> copies;
 		size_t validTracks = 0;
+		std::unordered_set<uint64_t> missingSources;           // sources that can't be read now and have no copy under their current name
 
 		for (size_t i = 0; i < files.size(); ++i) {
 			if (checkAbort()) break;
@@ -392,6 +474,7 @@ namespace psync {
 
 			if (!f.error.empty()) {
 				add(Action::Error, f.destRel, f.sourcePath, 0, f.error);
+				if (f.keepCopy) missingSources.insert(sourceHash(f.sourcePath));
 				continue;
 			}
 			f.destRel = sanitizeRel(f.destRel);
@@ -409,7 +492,6 @@ namespace psync {
 					L"Name collision: this destination path is already used by " + files[owner->second].sourcePath);
 				continue;
 			}
-			destOwner[destKey] = i;
 			desired.insert(destKey);
 
 			const auto oldIt = oldManifest.find(destKey);
@@ -422,15 +504,16 @@ namespace psync {
 				// Keep whatever is on the destination; a temporarily missing source must not delete it.
 				if (old) newManifest[destKey] = *old;
 				if (dst.exists) presentAfterSync.insert(destKey);
+				else missingSources.insert(sourceHash(f.sourcePath)); // the copy may still have an older name
 				continue;
 			}
+			destOwner[destKey] = i; // only now: a dead playlist entry must not block a file that exists
 			if (dst.exists && dst.isDir) {
 				add(Action::Error, f.destRel, f.sourcePath, src.size, L"A folder with this name exists on the destination");
 				continue;
 			}
 
-			++validTracks;
-			ManifestEntry fresh{ f.destRel, src.size, src.mtime, f.tagHash, f.techHash };
+			if (!f.isCover) ++validTracks;
 
 			if (!dst.exists) {
 				copies.push_back(PlanItem{ i, false, L"New file", src, dst });
@@ -440,14 +523,15 @@ namespace psync {
 
 			bool replace = false;
 			std::wstring reason;
-			ManifestEntry keep = old ? *old : fresh;
+			ManifestEntry keep = old ? *old : ManifestEntry{ f.destRel, src.size, src.mtime, f.tagHash, f.techHash, Origin::Adopted };
 			keep.destRel = f.destRel;
+			keep.srcHash = sourceHash(f.sourcePath);
 
 			auto decideBySizeDate = [&](bool useManifest) {
 				if (src.size != dst.size) {
 					replace = true;
 					reason = L"Size differs (source " + formatBytesShort(src.size) + L", destination " + formatBytesShort(dst.size) + L")";
-				} else if (useManifest && old) {
+				} else if (useManifest && old && old->srcMtime) {
 					if (!datesMatch(old->srcMtime, src.mtime) || old->srcSize != src.size) { replace = true; reason = L"Source modified since last sync"; }
 					else reason = L"Unchanged since last sync";
 				} else if (!reliableDates) {
@@ -457,16 +541,24 @@ namespace psync {
 				} else {
 					reason = L"Same size and date";
 				}
+				if (!replace && !keep.srcMtime) { keep.srcSize = src.size; keep.srcMtime = src.mtime; }
 			};
 
 			switch (opt.policy) {
 			case ExistingPolicy::Never:
 				reason = L"Already exists (same path and name)";
+				// Not compared, so nothing is known about it; the other modes must look for themselves later.
+				if (!old) keep.srcSize = keep.srcMtime = keep.tagHash = keep.techHash = 0;
 				break;
 			case ExistingPolicy::SizeOrDate:
 				decideBySizeDate(true);
 				break;
 			case ExistingPolicy::TagsOnly: {
+				if (!f.tagHash) { // the source's tags are unknown
+					decideBySizeDate(true);
+					reason = L"Source tags unknown; " + reason;
+					break;
+				}
 				uint64_t dTag = 0, dTech = 0;
 				bool have = false;
 				const wchar_t* via = L"";
@@ -502,6 +594,39 @@ namespace psync {
 			}
 		}
 
+		// ---- Never replace an original ----
+		// A destination that contains the library, or a link inside it that leads there, makes a replaced file a lost
+		// original. Files we know we copied are safe; anything else in such a place stays.
+		std::wstring rootPath;
+		std::unique_ptr<RootCheck> root;
+		if (!rootMissing && fs.localPath(L"", rootPath)) root = std::make_unique<RootCheck>(rootPath);
+		std::wstring sourceInRoot; // a source file inside the destination
+		if (root && (opt.removeOrphans || std::any_of(copies.begin(), copies.end(), [](const PlanItem& c) { return c.replace; }))) {
+			std::unordered_set<std::wstring> dirs;
+			for (auto& f : files) {
+				if (f.sourcePath.empty()) continue;
+				const std::wstring dir = f.sourcePath.substr(0, f.sourcePath.find_last_of(L'\\') + 1);
+				if (dirs.insert(dir).second && root->contains(dir)) { sourceInRoot = f.sourcePath; break; }
+			}
+		}
+		auto leadsOut = [&](const std::wstring& rel) { // the file's folder is behind a link out of the destination
+			std::wstring dir;
+			return root && fs.localPath(parentRel(rel), dir) && !root->containsReal(dir + L"\\");
+		};
+		copies.erase(std::remove_if(copies.begin(), copies.end(), [&](const PlanItem& c) {
+			if (!c.replace || !root) return false;
+			const SourceFile& f = files[c.fileIdx];
+			const auto old = oldManifest.find(pathKey(f.destRel));
+			if (old != oldManifest.end() && old->second.origin == Origin::Copied) return false;
+			if (sourceInRoot.empty() && !leadsOut(f.destRel)) return false;
+			std::wstring target;
+			fs.localPath(f.destRel, target);
+			if (fileId(longPath(target)) == fileId(longPath(f.sourcePath))) add(Action::Skipped, f.destRel, f.sourcePath, c.dst.size, L"This is the source file itself");
+			else add(Action::Error, f.destRel, f.sourcePath, c.src.size, L"Not replaced: the destination contains or leads to source files, and "
+				L"this file may be an original. If it's an outdated copy, delete it and sync again.");
+			return true;
+		}), copies.end());
+
 		// Files we write ourselves are never orphans.
 		std::unordered_set<std::wstring> ownFiles{ pathKey(kManifestName), pathKey(std::wstring(kManifestName) + kTempSuffix) };
 		if (opt.createNomedia) ownFiles.insert(pathKey(kNomediaName));
@@ -527,29 +652,35 @@ namespace psync {
 				rep.fatalError = L"None of the selected playlists' files could be synced, so nothing was removed (safety check).";
 				return;
 			}
-			// A destination that contains the sources (e.g. the library's own folder) would delete the library. Files
-			// found in place are adopted into the sync state, so this applies to both removal modes.
-			std::wstring rootPath;
-			if (fs.localPath(L"", rootPath)) {
-				// Both as written and by real location: a link inside the destination may lead out to the sources.
-				const std::wstring rootKey = pathKey(rootPath) + L"\\", realRootKey = realDirKey(rootPath + L"\\");
-				std::unordered_map<std::wstring, bool> insideRoot; // by source folder
-				for (auto& f : files) {
-					if (f.sourcePath.empty()) continue;
-					const std::wstring dir = f.sourcePath.substr(0, f.sourcePath.find_last_of(L'\\') + 1);
-					auto known = insideRoot.find(dir);
-					if (known == insideRoot.end()) known = insideRoot.emplace(dir, pathKey(dir).rfind(rootKey, 0) == 0 || realDirKey(dir).rfind(realRootKey, 0) == 0).first;
-					if (!known->second) continue;
-					rep.fatalError = L"The destination folder contains source files (" + f.sourcePath + L"). \"Remove files that are "
-						L"no longer in the playlists\" could delete them, so nothing was changed.";
-					return;
-				}
+			// Such a destination (e.g. the library's own folder) would lose originals.
+			if (!sourceInRoot.empty()) {
+				rep.fatalError = L"The destination folder contains source files (" + sourceInRoot + L"). \"Remove files that are "
+					L"no longer in the playlists\" could delete them, so nothing was changed.";
+				return;
 			}
 			progress.setPhase(L"Looking for files to remove");
+
+			// The copy of a source that is missing right now stays, also under an older name. Records of older versions don't
+			// tell the source, so all of those stay while a source is missing.
+			auto sourceMissing = [&](const ManifestEntry& e) {
+				if (e.srcHash) return missingSources.count(e.srcHash) != 0;
+				return e.origin == Origin::Unknown && !missingSources.empty() && !hasExtension(e.destRel, { L".m3u8" });
+			};
+			std::unordered_set<std::wstring> keptDirs; // folders of such copies; their covers stay as well
+			for (auto& kv : oldManifest) if (!kept(kv.first) && sourceMissing(kv.second)) keptDirs.insert(parentRel(kv.first));
+			auto keepForMissing = [&](const std::wstring& key, const ManifestEntry* e) {
+				return (e && sourceMissing(*e)) || (keptDirs.count(parentRel(key)) && hasExtension(key, { L".jpg", L".jpeg", L".png", L".gif", L".webp" }));
+			};
+			const wchar_t* keepReason = L"Kept: a source file is missing, and this may be its copy under an older name";
+
 			for (auto& kv : oldManifest) {
-				if (kept(kv.first)) continue;
-				DestStat st = fs.stat(kv.second.destRel);
-				if (st.exists && !st.isDir) removals.push_back(Removal{ kv.second.destRel, st.size });
+				const ManifestEntry& e = kv.second;
+				if (kept(kv.first) || e.origin == Origin::Adopted) continue; // adopted: not ours to remove
+				DestStat st = fs.stat(e.destRel);
+				if (!st.exists || st.isDir) continue;
+				if (keepForMissing(kv.first, &e)) add(Action::Skipped, e.destRel, L"", st.size, keepReason);
+				else if (e.origin == Origin::Unknown && leadsOut(e.destRel)) add(Action::Error, e.destRel, L"", st.size, L"Not removed: its folder is a link that leads out of the destination");
+				else removals.push_back(Removal{ e.destRel, st.size });
 			}
 			if (!opt.removeOnlyManaged) {
 				// Files we didn't copy: only inside the scope folder, and never hidden (dot) files or folders: on phones
@@ -560,7 +691,11 @@ namespace psync {
 					const std::wstring key = pathKey(rel);
 					if (!scopeKey.empty() && key.rfind(scopeKey, 0) != 0) return !checkAbort();
 					const bool hidden = rel[0] == L'.' || rel.find(L"\\.") != std::wstring::npos;
-					if (!hidden && !oldManifest.count(key) && !kept(key)) removals.push_back(Removal{ rel, size });
+					const auto rec = oldManifest.find(key);
+					const ManifestEntry* e = rec != oldManifest.end() ? &rec->second : nullptr;
+					if (hidden || kept(key) || (e && e->origin != Origin::Adopted)) return !checkAbort();
+					if (keepForMissing(key, e)) add(Action::Skipped, rel, L"", size, keepReason);
+					else removals.push_back(Removal{ rel, size });
 					return !checkAbort();
 				});
 			}
@@ -586,6 +721,24 @@ namespace psync {
 			}
 		}
 
+		// The state as of now, for saving before the run is complete: old records of everything not dealt with yet.
+		auto saveInterimState = [&]() {
+			Manifest m = oldManifest;
+			for (auto& e : rep.entries) if (e.action == Action::Removed) m.erase(pathKey(e.destRel));
+			for (auto& kv : newManifest) m[kv.first] = kv.second;
+			std::wstring err;
+			saveManifest(fs, m, opt.tagScheme, err);
+		};
+		// An exception (the device stopped answering) must not lose the record of what was done.
+		struct SaveOnThrow {
+			const std::function<void()> save;
+			const int before = std::uncaught_exceptions();
+			~SaveOnThrow() { if (std::uncaught_exceptions() > before) try { save(); } catch (...) {} }
+		} saveOnThrow{ [&]() { if (!opt.dryRun) saveInterimState(); } };
+		auto checkResponding = [&]() { // after an error: stop instead of failing for every remaining file
+			if (!fs.responding()) throw std::runtime_error("The destination stopped answering, so the sync was stopped. Reconnect it and sync again.");
+		};
+
 		// ---- Phase 3: remove orphans (first, to make room) ----
 		std::set<std::wstring> touchedDirs;
 		if (!removals.empty()) progress.setPhase(opt.dryRun ? L"Checking removals" : L"Removing files");
@@ -607,6 +760,7 @@ namespace psync {
 				add(Action::Error, r.rel, L"", r.size, err);
 				auto it = oldManifest.find(pathKey(r.rel));
 				if (it != oldManifest.end()) newManifest[it->first] = it->second;
+				checkResponding();
 			}
 		}
 		// Remove folders left empty, deepest first, never the root itself.
@@ -623,6 +777,7 @@ namespace psync {
 		for (auto& c : copies) totalCopyBytes += c.src.size;
 		progress.setPhase(opt.dryRun ? L"Preparing preview" : L"Copying files");
 		FileProgressAdapter fileProgress(progress);
+		ULONGLONG lastSave = GetTickCount64();
 		for (size_t i = 0; i < copies.size(); ++i) {
 			if (checkAbort()) break;
 			auto& c = copies[i];
@@ -640,6 +795,7 @@ namespace psync {
 			auto fail = [&](const std::wstring& msg) {
 				add(Action::Error, f.destRel, f.sourcePath, c.src.size, msg);
 				if (!c.replace) presentAfterSync.erase(destKey); // a failed replace leaves the old copy in place
+				checkResponding();
 			};
 			std::wstring err;
 			if (!fs.ensureDir(parentRel(f.destRel), err)) { fail(err); continue; }
@@ -655,7 +811,8 @@ namespace psync {
 			add(act, f.destRel, f.sourcePath, c.src.size, c.reason);
 			rep.bytesCopied += c.src.size;
 			doneCopyBytes += c.src.size;
-			newManifest[destKey] = ManifestEntry{ f.destRel, c.src.size, c.src.mtime, f.tagHash, f.techHash };
+			newManifest[destKey] = ManifestEntry{ f.destRel, c.src.size, c.src.mtime, f.tagHash, f.techHash, Origin::Copied, sourceHash(f.sourcePath) };
+			if (GetTickCount64() - lastSave >= opt.stateSaveMs) { saveInterimState(); lastSave = GetTickCount64(); }
 		}
 		if (rep.aborted) {
 			// Copies that never ran: files that existed before stay listed, new ones simply aren't there.
@@ -699,7 +856,7 @@ namespace psync {
 				std::wstring info = std::to_wstring(n) + (n == 1 ? L" track" : L" tracks");
 				// Recorded in the sync state so "remove only files copied by Playlist Sync" also removes playlists
 				// that were renamed or deselected later.
-				const ManifestEntry plEntry{ rel };
+				const ManifestEntry plEntry{ rel, 0, 0, 0, 0, Origin::Copied };
 				if (same) { add(Action::Playlist, rel, pl.name, data.size(), L"Unchanged, " + info); newManifest[pathKey(rel)] = plEntry; continue; }
 				if (opt.dryRun) { add(Action::Playlist, rel, pl.name, data.size(), L"Would write, " + info); continue; }
 				std::wstring err;
