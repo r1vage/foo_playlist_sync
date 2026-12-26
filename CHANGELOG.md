@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 **Safety**
 - Originals are never overwritten when the destination contains the library or a link that leads there. Before, this was only checked with *Remove files that are no longer in the playlists* on, and links inside the destination weren't checked at all.
 - A destination that contains the source files is now also recognized through a network share (`\\server\share` and `C:\...` for the same folder).
